@@ -1,0 +1,439 @@
+name: Consensus activation replay
+run-name: Activation replay on ca12e5af and full Node suite
+
+on:
+  push:
+    branches: [trial/activation-ca12e5af]
+    paths: [.github/workflows/activation-replay.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  replay:
+    if: github.repository == 'kaulastudies/tip-protocol' && github.event.repository.private == false
+    name: Activation boundary, four controls and full Node suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CI: 'true'
+      FORCE_COLOR: '0'
+      NODE_OPTIONS: --max-old-space-size=6144
+    steps:
+      - name: Read the proposed consensus revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: theailaborg/tip-protocol
+          ref: ca12e5afde7e70cfd61f35c32f728db6c080264c
+          path: subject
+          persist-credentials: false
+      - name: Read the comparison revision for mixed versions
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: theailaborg/tip-protocol
+          ref: ab993d4d40784006207ee63baf34f0651a51ddff
+          path: base
+          persist-credentials: false
+      - name: Verify the two commits and source trees
+        run: |
+          test "$(git -C subject rev-parse HEAD)" = ca12e5afde7e70cfd61f35c32f728db6c080264c
+          test "$(git -C subject rev-parse HEAD^{tree})" = 29e29a97d50bf3f8e45017bcf61bf054bafcde61
+          test "$(git -C base rev-parse HEAD)" = ab993d4d40784006207ee63baf34f0651a51ddff
+          test "$(git -C base rev-parse HEAD^{tree})" = fed02140dabd4b55374da22ae7db8ed5d7fd7480
+          git -C subject log -1 --format='%H %T'
+          git -C base log -1 --format='%H %T'
+          echo "OLD_REPO=$GITHUB_WORKSPACE/base" >> "$GITHUB_ENV"
+          echo '## Consensus activation replay' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Subject ca12e5af, comparison ab993d4d. Two in-memory receivers use signed certificates and synthetic transaction markers. The retry cases simulate a single busy save.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install both revisions
+        run: |
+          node -v
+          npm -v
+          (cd base && npm install --no-audit --no-fund --no-package-lock)
+          (cd subject && npm install --no-audit --no-fund --no-package-lock)
+          git -C base diff --exit-code HEAD
+          git -C subject diff --exit-code HEAD
+      - name: Add the activation and delayed retry tests
+        working-directory: subject/node
+        shell: bash
+        run: |
+          set -eu
+          cd tests/consensus
+          cat > commit-activation-boundary.test.js <<'BOUNDARY'
+          /**
+           * @file tests/consensus/commit-activation-boundary.test.js
+           * The first active anchor can name a short-parent certificate from the old rule.
+           *
+           * © 2026 The AI Lab Intelligence Unobscured, Inc.
+           * License: TIPCL-1.0
+           */
+
+          "use strict";
+
+          const { initCrypto, generateMLDSAKeypair, computeTxId } = require("../../../shared/crypto");
+          const { CONSENSUS } = require("../../../shared/protocol-constants");
+          const { nowMs } = require("../../../shared/time");
+          const { loadConfig } = require("../../src/config");
+          const { initDAG } = require("../../src/dag");
+          const { createBullshark } = require("../../src/consensus/bullshark");
+          const { createNarwhal } = require("../../src/consensus/narwhal");
+          const { createMempool } = require("../../src/consensus/mempool");
+          const { createBatch, createBatchAck, createCertificate, computeQuorum } = require("../../src/consensus/certificate");
+          const { serializeCertificate } = require("../../src/consensus/certificate-codec");
+          const { loadTypes, encode } = require("../../src/network/proto");
+
+          const members = ["a", "b", "c", "d", "e"].map(id => `tip://node/${id}`);
+          const [A, B, C, D, E] = members;
+          const quorum = computeQuorum(members.length);
+          const T = CONSENSUS.BFT_TIME_GENESIS_MS + 60_000;
+          const keys = new Map();
+          const receivers = [];
+
+          beforeAll(async () => {
+            await initCrypto();
+            await loadTypes();
+            for (const id of members) keys.set(id, generateMLDSAKeypair());
+          });
+
+          beforeEach(() => {
+            jest.useFakeTimers({ now: T - 1000 });
+            jest.replaceProperty(process, "env", {
+              ...process.env, TIP_DETERMINISTIC_COMMIT_ACTIVATION_MS: String(T),
+            });
+          });
+
+          afterEach(() => {
+            for (const node of receivers.splice(0)) node.stop();
+            jest.restoreAllMocks();
+            jest.useRealTimers();
+          });
+
+          // Use the wire path so the receiver checks the signed time and the actual parents.
+          // Each batch has one distinct marker to make the two ordered groups observable.
+          function certificate(author, round, parents = []) {
+            const key = keys.get(author).privateKey;
+            const tx = {
+              tx_type: "REGISTER_IDENTITY", timestamp: nowMs(), data: { tip_id: `${author}/${round}` },
+              prev: [], signature: "00",
+            };
+            tx.tx_id = computeTxId(tx);
+            const batch = createBatch(round, author, [tx], key);
+            const acks = members.slice(0, quorum).map(id =>
+              createBatchAck(batch.hash, id, nowMs(), keys.get(id).privateKey));
+            return createCertificate(round, author, batch, acks, parents.map(p => p.hash), key);
+          }
+
+          function receiver(nodeId) {
+            const { deterministicCommitActivationMs } = loadConfig();
+            const dag = initDAG({ inMemory: true });
+            const groups = [];
+            const bullshark = createBullshark({
+              dag, getNodeIds: () => members, deterministicCommitActivationMs,
+              onOrderedTxs(txs, round) {
+                for (const tx of txs) dag.addTx(tx);
+                groups.push({ round, ids: txs.map(tx => tx.tx_id) });
+                return { committed: txs.length, dropped: 0 };
+              },
+            });
+            const narwhal = createNarwhal({
+              dag, mempool: createMempool(dag, { nodeId }), network: {},
+              config: { nodeId, nodeRegisteredId: nodeId, deterministicCommitActivationMs },
+              getNodeKey: id => keys.get(id)?.publicKey,
+              getNodeCount: () => members.length, getCommittee: () => members,
+              onCommit: bullshark.onRoundComplete,
+              onCertSaved: cert => bullshark.onCertSaved(cert.hash),
+            });
+            // Replay only. Moving the fake clock does not run local production timers.
+            narwhal.start();
+            receivers.push(narwhal);
+            async function receive(...certs) {
+              for (const cert of certs) {
+                await narwhal.handleIncomingCertificate(encode("Certificate", serializeCertificate(cert)));
+              }
+            }
+            return { dag, groups, bullshark, narwhal, receive };
+          }
+
+          test.each([
+            { offset: 0, anchorFirst: false },
+            { offset: 1, anchorFirst: true },
+          ])("the first active anchor at T + $offset ms preserves both decisions (anchor first: $anchorFirst)",
+            async ({ offset, anchorFirst }) => {
+              const x = receiver("x");
+              const y = receiver("y");
+              const r1 = members.map(id => certificate(id, 1));
+              const [a1, b1, c1, d1, e1] = r1;
+              await x.receive(a1, b1, c1);
+              await y.receive(c1, b1, a1);
+
+              // A2 has only A1. D2 is the only vote that misses A1.
+              jest.setSystemTime(T - 1);
+              const a2 = certificate(A, 2, [a1]);
+              const b2 = certificate(B, 2, r1);
+              const c2 = certificate(C, 2, r1);
+              const d2 = certificate(D, 2, r1.slice(1));
+              const e2 = certificate(E, 2, r1);
+              expect(quorum).toBe(4);
+              expect(a2.timestamp).toBe(T - 1);
+              expect(a2.parent_hashes).toEqual([a1.hash]);
+              await x.receive(a2);
+              expect(x.dag.getCertificate(a2.hash)).toBeTruthy();
+
+              jest.setSystemTime(T + offset);
+              const r3 = [A, B, C, D].map(id => certificate(id, 3, [a2, b2, c2, d2]));
+              const [a3, b3, c3, d3] = r3;
+              expect(b3.timestamp).toBe(T + offset);
+              expect(b3.parent_hashes).toHaveLength(quorum);
+              expect(b3.parent_hashes).toContain(a2.hash);
+
+              // X sees all four votes for A1. Y has only three until after round 4.
+              await x.receive(d1, e1, b2, c2, e2, d2, ...r3);
+              await y.receive(e1, d1, d2, c2, b2);
+              if (anchorFirst) {
+                await y.receive(b3);
+                expect(y.narwhal.stats().metrics.certs_parked).toBe(1);
+                expect(y.dag.getCertificate(b3.hash)).toBeFalsy();
+              }
+              await y.receive(a2);
+              if (!anchorFirst) await y.receive(b3);
+              expect(y.dag.getCertificate(b3.hash)).toBeTruthy();
+              await y.receive(d3, c3, a3);
+              expect(x.groups.map(g => g.round)).toEqual([2]);
+              expect(y.groups).toEqual([]);
+
+              jest.setSystemTime(T + 1000);
+              const r4 = [A, B, C, D].map(id => certificate(id, 4, r3));
+              await x.receive(...r4);
+              await y.receive(...r4.slice().reverse());
+              expect(x.groups.map(g => g.round)).toEqual([2, 4]);
+              expect(y.groups.map(g => g.round)).toEqual([2, 4]);
+              await y.receive(e2);
+
+              const expected = [r1, [a2, b2, c2, d2, e2], r3, r4];
+              for (const n of [x, y]) {
+                expected.forEach((certs, i) => {
+                  expect(n.dag.getCertificatesByRound(i + 1).map(c => c.hash).sort())
+                    .toEqual(certs.map(c => c.hash).sort());
+                });
+                expect(n.bullshark.stats().consensusIndex).toBe(2);
+                expect(n.narwhal.stats().metrics.certs_rejected_parents).toBe(0);
+                expect(n.dag.getCommit(2)).toMatchObject({ anchor_cert_hash: a1.hash, consensus_index: 1 });
+                expect(n.dag.getCommit(4)).toMatchObject({ anchor_cert_hash: b3.hash, consensus_index: 2 });
+              }
+              expect(x.bullshark.stats().metrics.anchors_committed_linked).toBe(0);
+              expect(y.bullshark.stats().metrics.anchors_committed_linked).toBe(1);
+              expect(y.groups).toEqual(x.groups);
+              const ids = certs => certs.map(c => c.batch.txs[0].tx_id);
+              expect(x.groups[0].ids).toEqual(ids([a1]));
+              expect(x.groups[1].ids).toEqual(ids([b1, c1, d1, e1, a2, b2, c2, d2, b3]));
+              for (const round of [2, 4]) {
+                const row = x.dag.getCommit(round);
+                expect(row.txs_merkle_root).toBeTruthy();
+                expect(row.state_merkle_root).toBeTruthy();
+                expect(y.dag.getCommit(round).txs_merkle_root).toEqual(row.txs_merkle_root);
+                expect(y.dag.getCommit(round).state_merkle_root).toEqual(row.state_merkle_root);
+              }
+            });
+
+          test("the same one-parent shape signed at activation is rejected", async () => {
+            const x = receiver("x");
+            const a1 = certificate(A, 1);
+            await x.receive(a1);
+            jest.setSystemTime(T);
+            const short = certificate(A, 2, [a1]);
+            expect(short.timestamp).toBe(T);
+            await x.receive(short);
+            expect(Boolean(x.dag.getCertificate(short.hash))).toBe(false);
+            expect(x.narwhal.stats().metrics.certs_rejected_parents).toBe(1);
+          });
+          BOUNDARY
+          python3 - <<'PY'
+          from pathlib import Path
+
+          file = Path('narwhal-round-quorum.test.js')
+          marker = '  test("on start it joins the short round, seals on its parents and completes it"'
+          original = file.read_text()
+          if original.count(marker) != 1:
+              raise RuntimeError('Unexpected Narwhal fixture')
+          cases = r'''  test.each([[-1, false], [0, true]])("late parent after a busy save at activation offset %i ms", async (offset, retry) => {
+              const activationMs = nowMs();
+              const fx = build({ activationMs });
+              // Keep the scheduled retry pending. Only the late parent can trigger a second save here.
+              jest.useFakeTimers({ now: activationMs + offset });
+              try {
+                const { dag, narwhal } = fx;
+                for (const id of [SELF, C]) dag.saveCertificate(makeCert(fx, 1, id, [SELF, C], []));
+                narwhal.start();
+                narwhal.exitSyncMode(1);
+                jest.advanceTimersByTime(0);
+                expect(narwhal.currentRound()).toBe(2);
+
+                const save = jest.spyOn(dag, "saveCertificate").mockImplementationOnce(() => {
+                  throw new Error("database connection is busy");
+                });
+                ackOwnBatch(fx, 2);
+                expect(save).toHaveBeenCalledWith(expect.objectContaining({ round: 2, author_node_id: SELF }));
+                expect(dag.getCertificateByAuthorRound(SELF, 2)).toBeFalsy();
+
+                await narwhal.handleIncomingCertificate(peerCert(fx, 1, B, [B, C], []));
+                expect(dag.getCertificateByAuthorRound(B, 1)).toBeTruthy();
+                expect(Boolean(dag.getCertificateByAuthorRound(SELF, 2))).toBe(retry);
+                expect(fx.published.filter(p => p.topic === "tip/certificates")).toHaveLength(retry ? 1 : 0);
+              } finally {
+                fx.narwhal.stop();
+                jest.restoreAllMocks();
+                jest.useRealTimers();
+              }
+            });
+
+          '''
+          file.write_text(original.replace(marker, cases + marker))
+          PY
+          sha256sum --check <<'DIGEST'
+          a1a62007fed772d0603e643083d40fbed695149714ac71380de39d410f947c02  commit-activation-boundary.test.js
+          6a52097f411da4101b51747a85f3225c63bfe7778504005df143d7f2a0dbafae  narwhal-round-quorum.test.js
+          DIGEST
+      - name: Check four independent changes and restore the source
+        working-directory: subject/node
+        shell: python
+        run: |
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          tests = 'tests/consensus/'
+          boundary = tests + 'commit-activation-boundary.test.js'
+          retry = tests + 'narwhal-round-quorum.test.js'
+          cases = ['T + 0 ms', 'T + 1 ms', 'one-parent shape', 'offset -1 ms', 'offset 0 ms']
+          summary = Path(os.environ['GITHUB_STEP_SUMMARY'])
+          report = Path(os.environ['RUNNER_TEMP']) / 'activation.json'
+
+          def explain(text):
+              print(text, flush=True)
+              with summary.open('a') as output:
+                  print(text, file=output)
+
+          def run(label, expected):
+              report.unlink(missing_ok=True)
+              cmd = ['npm', 'test', '--', '--runTestsByPath', boundary, retry,
+                     '--testNamePattern', 'first active anchor at T|same one-parent shape|late parent after a busy save',
+                     '--no-cache', '--silent', '--json', '--outputFile', str(report)]
+              call = subprocess.run(cmd, timeout=180)
+              result = json.loads(report.read_text())
+              actual = {}
+              for suite in result['testResults']:
+                  for test in suite['assertionResults']:
+                      if test['status'] == 'pending':
+                          continue
+                      matched = [key for key in cases if key in test['title']]
+                      if len(matched) != 1 or matched[0] in actual:
+                          raise RuntimeError('Unexpected case ' + test['title'])
+                      actual[matched[0]] = test
+              if (set(actual) != set(cases) or result['wasInterrupted'] or result['numRuntimeErrorTestSuites']
+                      or result['numTotalTestSuites'] != 2 or call.returncode != int(bool(expected))
+                      or result['numFailedTests'] != len(expected)):
+                  raise RuntimeError('Unexpected test or process result for ' + label)
+              cells = []
+              for case in cases:
+                  test = actual[case]
+                  error = expected.get(case)
+                  messages = '\n'.join(test['failureMessages'])
+                  if error:
+                      if test['status'] != 'failed' or error not in messages:
+                          raise RuntimeError('Wrong failure for ' + label + ', ' + case)
+                      cells.append('Detected')
+                  elif test['status'] == 'passed':
+                      cells.append('Pass')
+                  else:
+                      raise RuntimeError('Unexpected failure for ' + label + ', ' + case)
+              explain('| ' + label + ' | ' + ' | '.join(cells) + ' |')
+
+          def change(label, module, old, new, expected):
+              file = Path('src/consensus') / (module + '.js')
+              original = file.read_bytes()
+              if original.count(old.encode()) != 1:
+                  raise RuntimeError('Wrong source for ' + label)
+              try:
+                  file.write_bytes(original.replace(old.encode(), new.encode()))
+                  run(label, expected)
+              finally:
+                  file.write_bytes(original)
+              if file.read_bytes() != original:
+                  raise RuntimeError('Restoration failed')
+
+          explain('An intentional change must fail only the expected assertions. Detected means that the test caught that change.')
+          explain('')
+          explain('| Run | At T | T+1 ms | Short parent | Retry T-1 ms | Retry at T |')
+          explain('| --- | --- | --- | --- | --- | --- |')
+          run('Original', {})
+          change('Activate 1 ms late', 'bullshark',
+                 'leaderCert.timestamp >= deterministicCommitActivationMs',
+                 'leaderCert.timestamp > deterministicCommitActivationMs', {cases[0]: '-   2,'})
+          change('Omit incoming parent check', 'narwhal',
+                 'cert.round > 1 && cert.timestamp >= _rulesFromMs', 'false',
+                 {cases[2]: 'Received: true'})
+          change('Use arrival time', 'narwhal',
+                 'cert.timestamp >= _rulesFromMs', 'nowMs() >= _rulesFromMs',
+                 {cases[0]: 'toBeTruthy', cases[1]: 'toBeTruthy'})
+          change('Remove late-parent retry guard', 'narwhal',
+                 'if (cert.round === _currentRound - 1 && _roundRulesActive()) _tryCreateCertificate();',
+                 'if (cert.round === _currentRound - 1) _tryCreateCertificate();',
+                 {cases[3]: 'Received: true'})
+          run('Restored', {})
+          explain('')
+          explain('All four controls detected. All five cases passed after restoration.')
+      - name: Check restoration and run all Node tests in band
+        working-directory: subject/node
+        shell: bash
+        run: |
+          git diff --exit-code HEAD -- src ../shared
+          npm test -- --silent --json --outputFile="$RUNNER_TEMP/full.json"
+      - name: Verify test discovery and report skipped cases
+        if: always()
+        working-directory: subject/node
+        shell: python
+        run: |
+          import json
+          import os
+          from pathlib import Path
+
+          report = Path(os.environ['RUNNER_TEMP']) / 'full.json'
+          data = json.loads(report.read_text())
+          summary = Path(os.environ['GITHUB_STEP_SUMMARY'])
+          files = {Path(s['name']).resolve().relative_to(Path.cwd().resolve()).as_posix(): s['assertionResults']
+                   for s in data['testResults']}
+          expected = {p.as_posix() for p in Path('tests').rglob('*.test.js')}
+          if set(files) != expected:
+              raise RuntimeError('Test discovery mismatch ' + str(sorted(set(files) ^ expected)))
+          prefix = 'tests/consensus/'
+          consensus = [t for path, rows in files.items() if path.startswith(prefix) for t in rows]
+          cluster = files[prefix + 'deterministic-commit-cluster.test.js']
+          original = files[prefix + 'commit-activation-boundary.test.js']
+          retry = [t for t in files[prefix + 'narwhal-round-quorum.test.js'] if 'late parent after a busy save' in t['title']]
+          passed = lambda rows: sum(t['status'] == 'passed' for t in rows)
+          with summary.open('a') as output:
+              for line in [
+                  '### Full Node suite, in band',
+                  f"- {data['numPassedTests']} passed, {data['numFailedTests']} failed, {data['numPendingTests']} skipped, {data['numTodoTests']} todo",
+                  f"- {passed(consensus)}/{len(consensus)} consensus tests including the five trial cases",
+                  f"- {passed(cluster)}/{len(cluster)} crossing and mixed-version cases",
+                  f"- {passed(original + retry)}/5 activation and retry cases",
+                  '', 'Skipped tests by file', ''
+              ]:
+                  print(line)
+                  print(line, file=output)
+              for path, rows in sorted(files.items()):
+                  count = sum(t['status'] == 'pending' for t in rows)
+                  if count:
+                      print(f'- {path} ({count})', file=output)
+          if (not data['success'] or data['wasInterrupted'] or data['numRuntimeErrorTestSuites']
+                  or data['numFailedTests'] or data['numFailedTestSuites']
+                  or len(original) != 3 or len(retry) != 2 or passed(original + retry) != 5
+                  or len(cluster) != 6 or passed(cluster) != 6 or passed(consensus) != len(consensus)):
+              raise RuntimeError('The full run did not meet the trial requirements')
