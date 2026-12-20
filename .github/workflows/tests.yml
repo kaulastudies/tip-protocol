@@ -108,7 +108,7 @@ jobs:
       - *checkout
       - *node
       - *install
-      - name: Run the store contract and both adapter suites
+      - name: Run the store contract, both adapters and timestamp checks
         working-directory: node
         env:
           DB_DRIVER: postgres
@@ -121,6 +121,7 @@ jobs:
         run: >-
           npm test -- --runTestsByPath tests/store-conformance.test.js
           tests/db/knex-adapter-committee.test.js tests/db/knex-adapter-snapshot.test.js
+          tests/regression/timestamp-discipline.test.js
 
   examples:
     name: Agentic provenance
