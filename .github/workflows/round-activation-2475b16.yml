@@ -1,0 +1,618 @@
+name: Round activation and upgrade checks
+run-name: Compare 2475b16 with a6975fc and record the full Node result
+on:
+  push:
+    branches: [lab/activation-2475b16, trial/activation-2475b16]
+    paths: [.github/workflows/round-activation-2475b16.yml]
+permissions:
+  contents: read
+
+jobs:
+  evidence:
+    if: >-
+      (github.repository == 'kaulastudies/tip-lab' && github.event.repository.private == true && github.ref_name == 'lab/activation-2475b16') ||
+      (github.repository == 'kaulastudies/tip-protocol' && github.event.repository.private == false && github.ref_name == 'trial/activation-2475b16')
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [reproduction, full-node, mixed, upgrade, binding-checks]
+    name: Round activation / ${{ matrix.check }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CI: 'true'
+      FORCE_COLOR: '0'
+      NODE_OPTIONS: --max-old-space-size=6144
+    steps:
+      - name: Check out the pinned head
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: theailaborg/tip-protocol
+          ref: 2475b16ff8b8913188861b55ddbe98fe3025beba
+          path: subject
+          persist-credentials: false
+      - name: Check out the pinned base
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: theailaborg/tip-protocol
+          ref: a6975fcb8dd7497ecd12797a1ee8b49c14561739
+          path: base
+          persist-credentials: false
+      - name: Check out the earlier deterministic rule for the upgrade simulation
+        if: matrix.check == 'upgrade'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: theailaborg/tip-protocol
+          ref: 257753935e1a8ba1726f7a57ab652cfa29eae41c
+          path: earlier
+          persist-credentials: false
+      - name: Use Node 24
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Verify commits and source trees
+        run: |
+          test "$(git -C subject rev-parse HEAD)" = 2475b16ff8b8913188861b55ddbe98fe3025beba
+          test "$(git -C subject rev-parse HEAD^{tree})" = 222676f3debdd1a8db2a7d3da68b0b329aebcee9
+          git -C subject log -1 --format='%H %T'
+          test "$(git -C base rev-parse HEAD)" = a6975fcb8dd7497ecd12797a1ee8b49c14561739
+          test "$(git -C base rev-parse HEAD^{tree})" = 608e9fd3ad3f51ecfba90a71f230896e060a7154
+          git -C base log -1 --format='%H %T'
+          if [ -d earlier ]; then
+            test "$(git -C earlier rev-parse HEAD)" = 257753935e1a8ba1726f7a57ab652cfa29eae41c
+            test "$(git -C earlier rev-parse HEAD^{tree})" = 0631fc74f26bf2cbfc878fba2cb579b44182d2e2
+            git -C earlier log -1 --format='%H %T'
+          fi
+          if [ "${{ matrix.check }}" != full-node ]; then
+            echo "OLD_REPO=$GITHUB_WORKSPACE/base" >> "$GITHUB_ENV"
+          fi
+      - name: Install workspace dependencies on both revisions
+        run: |
+          node --version
+          npm --version
+          (cd base && npm install --no-audit --no-fund --no-package-lock)
+          (cd subject && npm install --no-audit --no-fund --no-package-lock)
+          if [ -d earlier ]; then
+            (cd earlier && npm install --no-audit --no-fund --no-package-lock)
+            git -C earlier diff --exit-code HEAD
+          fi
+          git -C subject diff --exit-code HEAD
+          git -C base diff --exit-code HEAD
+      - name: Run the unmodified Node suite in band
+        if: matrix.check == 'full-node'
+        working-directory: subject/node
+        run: |
+          rc=0
+          npm test -- --silent --json --outputFile "$RUNNER_TEMP/all.json" || rc=$?
+          python3 - "$RUNNER_TEMP/all.json" <<'FULL'
+          import json, sys, os
+          data=json.load(open(sys.argv[1]))
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as report:
+              print("## Unmodified Node suite, 2475b16 with default settings. The mixed job compares against a6975fc separately.",file=report)
+              for k in ("numPassedTests","numFailedTests","numPendingTests","numTodoTests","numRuntimeErrorTestSuites"):
+                  print("- "+k+" "+str(data[k]),file=report)
+              for suite in data["testResults"]:
+                  name=suite["name"].split("/")[-1]
+                  if name in {"deterministic-commit-binding.test.js", "deterministic-commit-switch.test.js", "deterministic-commit-scenarios.test.js", "sealed-unreachable-requeue.test.js", "narwhal-own-cert-requeue.test.js", "narwhal-round-quorum.test.js"}:
+                      from collections import Counter
+                      counts=dict(Counter(t["status"] for t in suite["assertionResults"]))
+                      print(name, counts, flush=True)
+                      print("- "+name+" "+str(counts), file=report)
+                  if suite["status"]=="failed":
+                      print("- Failed suite "+suite["name"].split("/node/")[-1], file=report)
+          if data["wasInterrupted"] or not data["success"] or data["numFailedTests"] or data["numRuntimeErrorTestSuites"]:
+              raise SystemExit(1)
+          FULL
+          exit "$rc"
+      - name: Mixed versions before activation against main
+        if: matrix.check == 'mixed'
+        working-directory: subject/node
+        run: |
+          npm test -- --silent --verbose --runTestsByPath tests/consensus/deterministic-commit-versions.test.js -t 'mixed versions before the activation' --json --outputFile "$RUNNER_TEMP/mixed.json"
+          python3 - "$RUNNER_TEMP/mixed.json" <<'MIXED'
+          import json,os,sys
+          j=json.load(open(sys.argv[1]))
+          tests=[t for s in j["testResults"] for t in s["assertionResults"] if "mixed versions before the activation" in t["fullName"]]
+          if len(tests)!=19 or not all(t["status"]=="passed" for t in tests) or not any("sensitivity" in t["title"] for t in tests):
+              raise SystemExit("Incomplete mixed-version comparison")
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as out:
+              print("Mixed versions against a6975fc including sensitivity:",len(tests),"passed",file=out)
+          MIXED
+      - name: Move from the earlier deterministic rule to later parent binding
+        if: matrix.check == 'upgrade'
+        working-directory: subject/node
+        run: |
+          export OLD_REPO="$GITHUB_WORKSPACE/earlier"
+          export SWITCH_SEED_FROM=1 SWITCH_SEED_TO=1 SWITCH_NODES=3,7
+          export SWITCH_OUT="$RUNNER_TEMP/switch.jsonl"
+          rc=0
+          npm test -- --silent --verbose --runTestsByPath tests/consensus/deterministic-commit-switch.test.js --json --outputFile "$RUNNER_TEMP/switch.json" || rc=$?
+          python3 - "$RUNNER_TEMP/switch.json" <<'UPGRADE'
+          import json,os,sys
+          j=json.load(open(sys.argv[1]))
+          variants="rolling together late sync sync_pre snapshot snapshot_pre far restart_all heavy rollback".split()
+          expected={f"{v}, {n} nodes, seed 1" for v in variants for n in (3,7)}
+          items=[t for s in j["testResults"] for t in s["assertionResults"]]
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as out:
+              print("## Upgrade simulation from 2577539 to 2475b16",file=out)
+              for t in items:
+                  print("- "+t["title"]+" "+t["status"],file=out)
+          if {t["title"] for t in items}!=expected or len(items)!=len(expected) or j["numPassedTests"]!=len(expected):
+              raise SystemExit("Incomplete or failed upgrade simulation")
+          UPGRADE
+          exit "$rc"
+      - name: Check the three updated binding mutations in an isolated checkout
+        if: matrix.check == 'binding-checks'
+        run: |
+          set -eo pipefail
+          ids=(votes-propose-committee format-early format-late)
+          rc=0
+          node subject/node/scripts/det-commit-mutations.js "$GITHUB_WORKSPACE/subject" "${ids[@]}" | tee "$RUNNER_TEMP/binding.log" || rc=$?
+          python3 - "$RUNNER_TEMP/binding.log" <<'CHECK'
+          import os,sys
+          wanted={"votes-propose-committee","format-early","format-late"}
+          rows=[s.rstrip().split("\t") for s in open(sys.argv[1]) if s.split("\t")[0] in wanted]
+          with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as out:
+              print("## Additional mutation checks",file=out)
+              for r in rows:
+                  print("- "+" ".join(r),file=out)
+          if len(rows)!=3 or {r[0] for r in rows}!=wanted or any(len(r)<6 or r[1]!="KILLED" or r[3]=="-" or any("total" not in i for i in r[4:]) for r in rows):
+              raise SystemExit("Check binding results for missing, undetected or incomplete tests")
+          CHECK
+          exit "$rc"
+      - name: Prepare the two in-memory fixtures
+        if: matrix.check == 'reproduction'
+        run: |
+          cat > boundary.js <<'BOUNDARY'
+          /**
+           * @file tests/consensus/commit-round-boundary.test.js
+           * The first active anchor can name a short-parent certificate from the old rule.
+           *
+           * © 2026 The AI Lab Intelligence Unobscured, Inc.
+           * License: TIPCL-1.0
+           */
+
+          "use strict";
+
+          const { initCrypto, generateMLDSAKeypair, computeTxId } = require("../../../shared/crypto");
+          const { CONSENSUS } = require("../../../shared/protocol-constants");
+          const { nowMs } = require("../../../shared/time");
+          const { historyDigest } = require("../../src/consensus/history-digest");
+          const R = 3;
+          const { initDAG } = require("../../src/dag");
+          const { createBullshark } = require("../../src/consensus/bullshark");
+          const { createNarwhal } = require("../../src/consensus/narwhal");
+          const { createMempool } = require("../../src/consensus/mempool");
+          const { createBatch, createBatchAck, createCertificate, computeQuorum } = require("../../src/consensus/certificate");
+          const { serializeCertificate } = require("../../src/consensus/certificate-codec");
+          const { loadTypes, encode } = require("../../src/network/proto");
+
+          const members = ["a", "b", "c", "d", "e"].map(id => `tip://node/${id}`);
+          const [A, B, C, D, E] = members;
+          const quorum = computeQuorum(members.length);
+          const T = CONSENSUS.BFT_TIME_GENESIS_MS + 60_000;
+          const keys = new Map();
+          const receivers = [];
+
+          beforeAll(async () => {
+            await initCrypto();
+            await loadTypes();
+            for (const id of members) keys.set(id, generateMLDSAKeypair());
+          });
+
+          beforeEach(() => {
+            jest.useFakeTimers({ now: T - 1000 });
+            jest.replaceProperty(process, "env", {
+              ...process.env, TIP_DETERMINISTIC_COMMIT_ACTIVATION_ROUND: String(R),
+            });
+          });
+
+          afterEach(() => {
+            for (const { narwhal, dag } of receivers.splice(0)) { narwhal.stop(); dag.close(); }
+            jest.restoreAllMocks();
+            jest.useRealTimers();
+          });
+
+          // Use the wire path so the receiver checks the certificate round and the actual parents.
+          // Each batch has one distinct marker to make the two ordered groups observable.
+          function certificate(author, round, parents = []) {
+            const key = keys.get(author).privateKey;
+            const tx = {
+              tx_type: "REGISTER_IDENTITY", timestamp: nowMs(), data: { tip_id: `${author}/${round}` },
+              prev: [], signature: "00",
+            };
+            tx.tx_id = computeTxId(tx);
+            const batch = createBatch(round, author, [tx], key, parents.map(p => p.hash));
+            const acks = members.slice(0, quorum).map(id =>
+              createBatchAck(batch.hash, id, nowMs(), keys.get(id).privateKey));
+            return createCertificate(round, author, batch, acks, parents.map(p => p.hash), key);
+          }
+
+          function receiver(nodeId) {
+            const own = generateMLDSAKeypair();
+            const dag = initDAG({ inMemory: true });
+            const groups = [];
+            const bullshark = createBullshark({
+              dag, getNodeIds: () => members,
+              onOrderedTxs(txs, round) {
+                for (const tx of txs) dag.addTx(tx);
+                groups.push({ round, ids: txs.map(tx => tx.tx_id) });
+                return { committed: txs.length, dropped: 0 };
+              },
+            });
+            const narwhal = createNarwhal({
+              dag, mempool: createMempool(dag, { nodeId }),
+              network: {
+                TOPICS: { MEMPOOL: "tip/mempool", CERTIFICATES: "tip/certificates", CONSENSUS: "tip/consensus" },
+                publish() {},
+              },
+              config: { nodeId, nodeRegisteredId: nodeId, nodePrivateKey: own.privateKey, nodePublicKey: own.publicKey },
+              getNodeKey: id => keys.get(id)?.publicKey,
+              getNodeCount: () => members.length, getCommittee: () => members,
+              onCommit: bullshark.onRoundComplete,
+              onCertSaved: cert => bullshark.onCertSaved(cert.hash),
+            });
+            // Replay only. Moving the fake clock does not run local production timers.
+            narwhal.start();
+            receivers.push({ narwhal, dag });
+            async function receive(...certs) {
+              for (const cert of certs) {
+                await narwhal.handleIncomingCertificate(encode("Certificate", serializeCertificate(cert)));
+              }
+            }
+            return { dag, groups, bullshark, narwhal, receive };
+          }
+
+          test.each([
+            { offset: 0, anchorFirst: false, aligned: false, splitVote: false },
+            { offset: 1, anchorFirst: true, aligned: false, splitVote: false },
+            { offset: 0, anchorFirst: false, aligned: true, splitVote: false },
+            { offset: 1, anchorFirst: true, aligned: true, splitVote: false },
+            { offset: 0, anchorFirst: false, aligned: true, splitVote: true },
+            { offset: 1, anchorFirst: true, aligned: true, splitVote: true },
+          ])("T+$offset ms, anchor first=$anchorFirst, same prior commit=$aligned, split votes=$splitVote",
+            async ({ offset, anchorFirst, aligned, splitVote }) => {
+              const x = receiver("x");
+              const y = receiver("y");
+              const r1 = members.map(id => certificate(id, 1));
+              const [a1, b1, c1, d1, e1] = r1;
+              await x.receive(a1, b1, c1);
+              await y.receive(c1, b1, a1);
+
+              // A2 has only A1. D2 is the only vote that misses A1.
+              jest.setSystemTime(T - 1);
+              const a2 = certificate(A, 2, [a1]);
+              const b2 = certificate(B, 2, r1);
+              const c2 = certificate(C, 2, r1);
+              const d2 = certificate(D, 2, r1.slice(1));
+              const e2 = certificate(E, 2, r1);
+              expect(quorum).toBe(4);
+              expect(a2.timestamp).toBe(T - 1);
+              expect(a2.parent_hashes).toEqual([a1.hash]);
+              await x.receive(a2);
+              expect(x.dag.getCertificate(a2.hash)).toBeTruthy();
+
+              jest.setSystemTime(T + offset);
+              const r3 = [A, B, C, D].map(id => certificate(id, 3, [a2, b2, c2, d2]));
+              const [a3, b3, c3, d3] = r3;
+              expect(b3.timestamp).toBe(T + offset);
+              expect(b3.parent_hashes).toHaveLength(quorum);
+              expect(b3.parent_hashes).toContain(a2.hash);
+
+              // X has four votes for A1. Y initially has three. Only the timing of E2
+              // differs between the original schedule and the matching-history control.
+              await x.receive(d1, e1, b2, c2, e2, d2, ...r3);
+              await y.receive(e1, d1, d2, c2, b2);
+              if (anchorFirst) {
+                await y.receive(b3);
+                expect(y.narwhal.stats().metrics.certs_parked).toBe(1);
+                expect(y.dag.getCertificate(b3.hash)).toBeFalsy();
+              }
+              await y.receive(a2);
+              if (aligned) await y.receive(e2);
+              if (!anchorFirst) await y.receive(b3);
+              expect(y.dag.getCertificate(b3.hash)).toBeTruthy();
+              await y.receive(d3, c3, a3);
+              expect(x.groups.map(g => g.round)).toEqual([2]);
+              expect(y.groups.map(g => g.round)).toEqual(aligned ? [2] : []);
+              const history = (n, to) => historyDigest(n.dag, 1, to).digest;
+              const sameBefore = history(x, 2) === history(y, 2);
+              expect(sameBefore).toBe(aligned);
+
+              // Two of four votes name B3 in the threshold control. The new rule
+              // needs two of five committee members. The old rule needs four.
+              if (splitVote) {
+                const e3 = certificate(E, 3, [a2, b2, c2, d2]);
+                await x.receive(e3);
+                await y.receive(e3);
+                r3.push(e3);
+              }
+              jest.setSystemTime(T + 1000);
+              const r4 = [A, B, C, D].map((id, i) =>
+                certificate(id, 4, splitVote && i > 1 ? r3.filter(c => c !== b3) : r3));
+              expect(r4.filter(c => c.parent_hashes.includes(b3.hash))).toHaveLength(splitVote ? 2 : 4);
+              await x.receive(...r4);
+              await y.receive(...r4.slice().reverse());
+              if (!aligned) await y.receive(e2);
+
+              const expected = [r1, [a2, b2, c2, d2, e2], r3, r4];
+              for (const n of [x, y]) {
+                expected.forEach((certs, i) => {
+                  expect(n.dag.getCertificatesByRound(i + 1).map(c => c.hash).sort())
+                    .toEqual(certs.map(c => c.hash).sort());
+                });
+              }
+              const left = x.dag.getCommit(4), right = y.dag.getCommit(4);
+              const summary = (n) => n.groups.map(g => [g.round, g.ids.length]);
+              const event = {
+                offset, anchorFirst, aligned, splitVote, sameBefore, x: summary(x), y: summary(y),
+                sameOrder: x.groups.flatMap(g => g.ids).join(",") === y.groups.flatMap(g => g.ids).join(","),
+                sameHistory: history(x, 4) === history(y, 4),
+                sameAnchor: !!left && !!right && left.anchor_cert_hash === right.anchor_cert_hash,
+                sameTxRoot: !!left && !!right && left.txs_merkle_root === right.txs_merkle_root,
+                sameStateRoot: !!left && !!right && left.state_merkle_root === right.state_merkle_root,
+                indices: [left?.consensus_index, right?.consensus_index],
+              };
+              if (process.env.TIP_REPLAY_TRACE) {
+                require("fs").appendFileSync(process.env.TIP_REPLAY_TRACE, JSON.stringify(event) + "\n");
+              }
+              // Compare after every certificate has been delivered to both receivers.
+              expect(x.groups.map(g => g.round)).toEqual([2, 4]);
+              expect(y.groups.map(g => g.round)).toEqual([2, 4]);
+              for (const n of [x, y]) {
+                expect(n.bullshark.stats().consensusIndex).toBe(2);
+                expect(n.dag.getCommit(2)).toMatchObject({ anchor_cert_hash: a1.hash, consensus_index: 1 });
+                expect(n.dag.getCommit(4)).toMatchObject({ anchor_cert_hash: b3.hash, consensus_index: 2 });
+              }
+              expect(event.sameHistory).toBe(true);
+              expect(y.groups).toEqual(x.groups);
+              const ids = certs => certs.map(c => c.batch.txs[0].tx_id);
+              expect(x.groups[0].ids).toEqual(ids([a1]));
+              expect(x.groups[1].ids).toEqual(ids([b1, c1, d1, e1, a2, b2, c2, d2, b3]));
+              for (const round of [2, 4]) {
+                const row = x.dag.getCommit(round);
+                expect(row.txs_merkle_root).toBeTruthy();
+                expect(row.state_merkle_root).toBeTruthy();
+                expect(y.dag.getCommit(round).txs_merkle_root).toEqual(row.txs_merkle_root);
+                expect(y.dag.getCommit(round).state_merkle_root).toEqual(row.state_merkle_root);
+              }
+            });
+
+          test("the same one-parent shape is accepted at round 2 and rejected at round 3", async () => {
+            const x = receiver("x");
+            const r1 = members.map(id => certificate(id, 1));
+            await x.receive(...r1);
+            jest.setSystemTime(T);
+            const legacy = certificate(A, R - 1, [r1[0]]);
+            const others = [B, C, D].map(id => certificate(id, R - 1, r1));
+            const delayed = certificate(E, R - 1, [r1[0]]);
+            const short = certificate(A, R, [legacy]);
+            const valid = certificate(B, R, [legacy, ...others]);
+            expect(legacy.timestamp).toBe(short.timestamp);
+            jest.setSystemTime(T + 1000);
+            await x.receive(legacy, ...others);
+            expect(x.dag.getCertificate(legacy.hash)).toBeTruthy();
+            // A legacy certificate may first arrive after the receiver has advanced.
+            expect(x.narwhal.currentRound()).toBe(R);
+            await x.receive(delayed);
+            expect(x.dag.getCertificate(delayed.hash)).toBeTruthy();
+            await x.receive(valid);
+            expect(x.dag.getCertificate(valid.hash)).toBeTruthy();
+            const prior = x.narwhal.stats().metrics.certs_rejected_parents;
+            await x.receive(short);
+            expect(Boolean(x.dag.getCertificate(short.hash))).toBe(false);
+            expect(prior).toBe(0);
+            expect(x.narwhal.stats().metrics.certs_rejected_parents).toBe(1);
+          });
+          BOUNDARY
+          cat > proposer.js <<'PROPOSER'
+            test("a proposer omits a pulled certificate found short when its last parent arrives", async () => {
+              const { createSyncHandler } = require("../../src/sync/sync-handler");
+              const { createStreamPair } = require("../helpers/stream-pair");
+              const { createCertGate } = require("../../src/consensus/cert-gate");
+              const { parentQuorumRefusal } = require("../../src/consensus/parent-quorum");
+              const fx = build({ activationMs: 3 });
+              const { dag, narwhal } = fx;
+              const remote = initDAG({ inMemory: true });
+              const committeeAt = (round) => getActiveCommittee(dag, round);
+              const gate = createCertGate({ getCommittee: committeeAt, getNodeKey: (id) => fx.kp[id].publicKey });
+              const admitCert = (cert) => parentQuorumRefusal(cert, { getCertificate: (h) => dag.getCertificate(h), committeeAt });
+              try {
+                const quorum = [SELF, B];
+                const storedRound = (round, parents) => quorum.map((id) => {
+                  const cert = makeCert(fx, round, id, quorum, parents);
+                  dag.saveCertificate(cert);
+                  return cert.hash;
+                });
+                const previous = storedRound(2, storedRound(1, []));
+                const valid = storedRound(3, previous);
+
+                // Two distinct hashes can pass admission before both rounds are known.
+                const late = makeCert(fx, 1, C, quorum, []);
+                const pulled = makeCert(fx, 3, C, quorum, [previous[0], late.hash]);
+                remote.saveCertificate(pulled);
+                const { client, server } = createStreamPair();
+                const peer = createSyncHandler({ dag: remote, network: { handle: () => {} }, verifyCert: gate.verify });
+                const local = createSyncHandler({
+                  dag, network: { handle: () => {}, openStream: async () => client },
+                  verifyCert: gate.verify, admitCert,
+                });
+                expect(dag.getCertificate(late.hash)).toBeFalsy();
+                const [result] = await Promise.all([
+                  local.syncFromPeer("peer", { fromRound: 3 }), peer.handleIncomingSync(server, "peer"),
+                ]);
+                expect(result.imported).toBe(1);
+                const stored = dag.getCertificate(pulled.hash);
+                expect(stored).toBeTruthy();
+                expect(admitCert(stored)).toBeNull();
+
+                // The late parent is from round 1, leaving only one from round 2.
+                dag.saveCertificate(late);
+                expect(admitCert(stored)).toMatch(/fewer than a quorum/);
+                jest.useFakeTimers();
+                narwhal.start();
+                narwhal.exitSyncMode(3);
+                jest.advanceTimersByTime(0);
+                const batch = ownBatch(fx, 4);
+                expect(batch).toBeTruthy();
+                expect(batch.parent_hashes).not.toContain(pulled.hash);
+                expect([...batch.parent_hashes].sort()).toEqual([...valid].sort());
+              } finally {
+                narwhal.stop();
+                jest.useRealTimers();
+                remote.close();
+                dag.close();
+              }
+            });
+          PROPOSER
+          echo '6ad9118130d2d35e5846cb508c6b08b75b52e678f97a9ff202963db9fe2b3afb  boundary.js' | sha256sum -c -
+      - name: Compare the base, two strict observations, five controls and five targeted changes
+        if: matrix.check == 'reproduction'
+        run: |
+          python3 - <<'REPLAY'
+          import hashlib, json, os, re, subprocess, tempfile
+          from pathlib import Path
+
+          work = Path.cwd()
+          base = work / 'base'
+          head = work / 'subject'
+          report = Path(os.environ['GITHUB_STEP_SUMMARY'])
+          scratch = Path(tempfile.mkdtemp(dir=os.environ['RUNNER_TEMP']))
+          diagnostic = 'tests/consensus/commit-round-boundary.test.js'
+          parent = 'tests/consensus/narwhal-round-quorum.test.js'
+          marker = 'the same one-parent shape'
+          extra = 'a proposer omits a pulled certificate'
+          controls = 'same prior commit=true|one-parent shape'
+          cases = ['T+0 ms, anchor first=false, same prior commit=false, split votes=false',
+                   'T+1 ms, anchor first=true, same prior commit=false, split votes=false',
+                   'T+0 ms, anchor first=false, same prior commit=true, split votes=false',
+                   'T+1 ms, anchor first=true, same prior commit=true, split votes=false',
+                   'T+0 ms, anchor first=false, same prior commit=true, split votes=true',
+                   'T+1 ms, anchor first=true, same prior commit=true, split votes=true',
+                   'the same one-parent shape is accepted at round 2 and rejected at round 3']
+          def need(cond, why):
+              if not cond:
+                  raise RuntimeError(why)
+          def note(text=''):
+              print(text,flush=True)
+              with report.open('a') as f:
+                  print(text,file=f)
+          def digest(data):
+              return hashlib.sha256(data).hexdigest()
+
+          def run(label, tree, fail, name=diagnostic, select=None):
+              dst = scratch / (label+'.json')
+              trace = scratch / (label+'.jsonl')
+              print('Testing', label, flush=True)
+              argv=['npm','test','--','--silent','--runTestsByPath',name,'--json','--outputFile',str(dst)]
+              if select:
+                  argv += ['--testNamePattern', select]
+              result=subprocess.run(argv,cwd=tree/'node',env={**os.environ,'TIP_REPLAY_TRACE':str(trace)})
+              j=json.loads(dst.read_text())
+              need(j['numTotalTestSuites']==1 and j['numRuntimeErrorTestSuites']==0 and not j['wasInterrupted'],label)
+              items = j['testResults'][0]['assertionResults']
+              taken = [t for t in items if t['status']!='pending']
+              need(len(taken)==len({t['title'] for t in taken}), label+' duplicate case')
+              if name==diagnostic:
+                  need(len(items)==7 and {t['title'] for t in taken}==set(cases[2:] if select else cases), label+' cases')
+              else:
+                  need(len(items)==20 and len(taken)==(1 if select else 20)
+                       and sum(t['title'].startswith(extra) for t in taken)==1,label+' proposer coverage')
+              bad={}
+              for t in taken:
+                  if t['status']=='passed':
+                      continue
+                  need(t['status']=='failed',label+' unknown status')
+                  key=cases.index(t['title']) if name==diagnostic else t['title'].startswith(extra) and 'proposer'
+                  msg='\n'.join(t['failureMessages'])
+                  need(key in fail and (name+':'+str(fail[key])+':') in msg, label+' unexpected failure '+t['title'])
+                  bad[key]=fail[key]
+              need(result.returncode==int(bool(fail)) and bad==fail and j['numFailedTests']==len(fail)
+                   and j['numPassedTests']==len(taken)-len(fail),label+' mismatch')
+              note('| '+label+' | '+str(j['numPassedTests'])+' | '+str(len(bad))+' | '+str(j['numPendingTests'])+' |')
+              if name==diagnostic and not select:
+                  rows=[json.loads(x) for x in trace.read_text().splitlines()]
+                  need(len(rows)==6,label+' trace count')
+                  print(json.dumps(rows, indent=2),flush=True)
+                  for k,v in enumerate(rows):
+                      need(v['offset']==k%2 and v['anchorFirst']==bool(k%2) and v['aligned']==(k>=2)
+                           and v['splitVote']==(k>=4) and v['sameBefore']==(k>=2),label+' schedule')
+                      if k<2:
+                          need(v['x']==[[2,1],[4,9]] and v['y']==[[4,10]] and v['sameOrder']
+                               and not v['sameHistory'] and v['sameAnchor'] and not v['sameTxRoot'] and v['sameStateRoot']
+                               and v['indices']==([2,2] if tree==head else [2,1]),label+' delayed vote')
+                      elif tree==base and k>=4:
+                          need(v['x']==v['y']==[[2,1]] and v['indices']==[None,None],label+' old quorum')
+                      else:
+                          need(v['x']==v['y']==[[2,1],[4,9]] and v['indices']==[2,2] and
+                               all(v[f] for f in ['sameOrder','sameHistory','sameAnchor','sameTxRoot','sameStateRoot']),
+                               label+' matched control')
+                  return rows
+
+          def changed(label, module, old, new, expected, proposer=False):
+              file=head/'node/src/consensus'/(module+'.js')
+              pristine=file.read_bytes()
+              need(pristine.count(old.encode())==1,label+' source anchor')
+              try:
+                  file.write_bytes(pristine.replace(old.encode(),new.encode()))
+                  run(label,head,expected,parent if proposer else diagnostic,extra if proposer else controls)
+              finally:
+                  file.write_bytes(pristine)
+              need(pristine==file.read_bytes(),label+' restore')
+
+          note('## Round 3 activation replay')
+          note('Source 2475b16 and base a6975fc. Synthetic markers on two in-memory receivers.')
+          note('Expected baseline: two strict history differences. This job checks if they recur. The controls exclude those cases. Each of the five targeted changes must cause the expected assertion failure.')
+          note()
+          note('| Run | Passed | Failed | Filtered |')
+          note('| --- | ---: | ---: | ---: |')
+          for checkout in [base,head]:
+              target=checkout/'node'/diagnostic
+              need(not target.exists(),'Use fresh checkouts')
+              target.write_bytes((work/'boundary.js').read_bytes())
+          proposer_file=head/'node'/parent
+          original=proposer_file.read_bytes()
+          try:
+              run('base-all',base,{0:195,1:195,4:194,5:194,6:237})
+              check={0:195,1:195}
+              first=run('head-all',head,check)
+              run('matched-and-short',head,{},select=controls)
+              changed('activation-gt','deterministic-commit','return a !== NEVER && Number(r) >= a;',
+                      'return a !== NEVER && Number(r) > a;',{6:237})
+              strict='if (cert.round > 1 && activeAtRound(cert.round)'
+              changed('gossip-parents','narwhal',strict,strict.replace('if (','if (false && '),{6:237})
+              changed('arrival-round','narwhal',strict,strict.replace('activeAtRound(cert.round)','activeAtRound(_currentRound)'),{6:232})
+              changed('activation-wave-gt','bullshark','if (!det && waveOfRound(proposeRound) >= activationWave()) {',
+                      'if (!det && waveOfRound(proposeRound) > activationWave()) {',{4:194,5:194})
+              run('restored-controls',head,{},select=controls)
+              need(run('restored-all',head,check)==first,'Restored traces')
+              marker=b'describe("narwhal: own cert needs a quorum of previous-round parents", () => {\n'
+              addition=(work/'proposer.js').read_bytes()+b'\n'
+              need(original.count(marker)==1,'Unexpected parent test location')
+              proposer_file.write_bytes(original.replace(marker,marker+addition))
+              need(digest(proposer_file.read_bytes())=='1ecf0eba634b40841ea17209b8117b7d1a4eb02f0c8e997ec2b4287993337256','Unexpected test file')
+              run('proposer',head,{},parent,extra)
+              changed('seal-filter-off','narwhal','      if (!_passesParentRule(p)) continue;',
+                      '      if (false) continue;',{'proposer':256},True)
+              run('restored-proposer',head,{},parent,extra)
+              run('complete-quorum-file',head,{},parent)
+              note()
+              note('Both late-vote schedules ended at index 2 on each receiver. One recorded 1 + 9 markers and the other 10. Final order and state root agreed. History digests and round-4 transaction roots differed. All four matched controls and the short-parent case passed. All five targeted changes were detected.')
+              note()
+              note('This is a reproduction job. The separate full Node job runs on unmodified source.')
+              print('::warning::Two strict history comparisons failed on both the base and the tested revision. See the replay summary.')
+          finally:
+              proposer_file.write_bytes(original)
+              for checkout in [head,base]:
+                  (checkout/'node'/diagnostic).unlink(missing_ok=True)
+          REPLAY
+      - name: Confirm restoration of both source trees
+        if: always()
+        run: |
+          if [ -d earlier ]; then git -C earlier diff --exit-code HEAD; fi
+          for dir in subject base
+          do
+            git -C "$dir" diff --exit-code HEAD
+            test ! -e "$dir/node/tests/consensus/commit-round-boundary.test.js"
+          done
