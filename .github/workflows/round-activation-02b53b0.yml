@@ -1,17 +1,17 @@
 name: Round activation and upgrade checks
-run-name: Compare 2475b16 with a6975fc and record the full Node result
+run-name: Compare 02b53b0 with a6975fc and record the full Node result
 on:
   push:
-    branches: [lab/activation-2475b16, trial/activation-2475b16]
-    paths: [.github/workflows/round-activation-2475b16.yml]
+    branches: [lab/activation-02b53b0, trial/activation-02b53b0]
+    paths: [.github/workflows/round-activation-02b53b0.yml]
 permissions:
   contents: read
 
 jobs:
   evidence:
     if: >-
-      (github.repository == 'kaulastudies/tip-lab' && github.event.repository.private == true && github.ref_name == 'lab/activation-2475b16') ||
-      (github.repository == 'kaulastudies/tip-protocol' && github.event.repository.private == false && github.ref_name == 'trial/activation-2475b16')
+      (github.repository == 'kaulastudies/tip-lab' && github.event.repository.private == true && github.ref_name == 'lab/activation-02b53b0') ||
+      (github.repository == 'kaulastudies/tip-protocol' && github.event.repository.private == false && github.ref_name == 'trial/activation-02b53b0')
     strategy:
       fail-fast: false
       matrix:
@@ -28,7 +28,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: theailaborg/tip-protocol
-          ref: 2475b16ff8b8913188861b55ddbe98fe3025beba
+          ref: 02b53b0e9b428f80177793d32374d9ffa4d94941
           path: subject
           persist-credentials: false
       - name: Check out the pinned base
@@ -53,8 +53,8 @@ jobs:
           package-manager-cache: false
       - name: Verify commits and source trees
         run: |
-          test "$(git -C subject rev-parse HEAD)" = 2475b16ff8b8913188861b55ddbe98fe3025beba
-          test "$(git -C subject rev-parse HEAD^{tree})" = 222676f3debdd1a8db2a7d3da68b0b329aebcee9
+          test "$(git -C subject rev-parse HEAD)" = 02b53b0e9b428f80177793d32374d9ffa4d94941
+          test "$(git -C subject rev-parse HEAD^{tree})" = 50f47e175acd8a2263e66c497b7cae404ddcd7a6
           git -C subject log -1 --format='%H %T'
           test "$(git -C base rev-parse HEAD)" = a6975fcb8dd7497ecd12797a1ee8b49c14561739
           test "$(git -C base rev-parse HEAD^{tree})" = 608e9fd3ad3f51ecfba90a71f230896e060a7154
@@ -89,7 +89,7 @@ jobs:
           import json, sys, os
           data=json.load(open(sys.argv[1]))
           with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as report:
-              print("## Unmodified Node suite, 2475b16 with default settings. The mixed job compares against a6975fc separately.",file=report)
+              print("## Unmodified Node suite, 02b53b0 with default settings. The mixed job compares against a6975fc separately.",file=report)
               for k in ("numPassedTests","numFailedTests","numPendingTests","numTodoTests","numRuntimeErrorTestSuites"):
                   print("- "+k+" "+str(data[k]),file=report)
               for suite in data["testResults"]:
@@ -135,7 +135,7 @@ jobs:
           expected={f"{v}, {n} nodes, seed 1" for v in variants for n in (3,7)}
           items=[t for s in j["testResults"] for t in s["assertionResults"]]
           with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as out:
-              print("## Upgrade simulation from 2577539 to 2475b16",file=out)
+              print("## Upgrade simulation from 2577539 to 02b53b0",file=out)
               for t in items:
                   print("- "+t["title"]+" "+t["status"],file=out)
           if {t["title"] for t in items}!=expected or len(items)!=len(expected) or j["numPassedTests"]!=len(expected):
@@ -562,7 +562,7 @@ jobs:
               need(pristine==file.read_bytes(),label+' restore')
 
           note('## Round 3 activation replay')
-          note('Source 2475b16 and base a6975fc. Synthetic markers on two in-memory receivers.')
+          note('Source 02b53b0 and base a6975fc. Synthetic markers on two in-memory receivers.')
           note('Expected baseline: two strict history differences. This job checks if they recur. The controls exclude those cases. Each of the five targeted changes must cause the expected assertion failure.')
           note()
           note('| Run | Passed | Failed | Filtered |')
