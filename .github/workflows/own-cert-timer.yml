@@ -1,0 +1,57 @@
+name: Own certificate wait timer
+run-name: Leftover own-certificate timer on cba590f, test alone and with the one-line fix
+on:
+  push:
+    branches: [trial/own-cert-timer]
+permissions:
+  contents: read
+jobs:
+  proof:
+    if: github.repository == 'kaulastudies/tip-protocol' && github.event.repository.private == false
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [before-after, full-node]
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CI: 'true'
+      NODE_OPTIONS: --max-old-space-size=6144
+      P: ${{ github.workspace }}/lab/proof/2026-12-22-own-cert
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: lab
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: theailaborg/tip-protocol
+          ref: cba590f9f07a1e19597dd25d9d2c3a91e0a4ac9e
+          path: subject
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: cd subject && npm install --no-audit --no-fund --no-package-lock && git diff --exit-code HEAD
+      - name: Original, test alone, test with fix, fix removed again
+        if: matrix.part == 'before-after'
+        run: |
+          check() { # label passed failed
+            (cd subject/node && npm test -- --silent tests/consensus/narwhal-round-quorum.test.js tests/consensus/certificate-parents-bound.test.js --json --outputFile "$RUNNER_TEMP/r.json") || true
+            jq -r --arg l "$1" '"RESULT \($l): \(.numPassedTests) passed, \(.numFailedTests) failed" , (.testResults[].assertionResults[] | select(.status=="failed") | "  failed: \(.title)")' "$RUNNER_TEMP/r.json" | tee -a "$GITHUB_STEP_SUMMARY"
+            jq -e --argjson p "$2" --argjson f "$3" '.numPassedTests==$p and .numFailedTests==$f and .numRuntimeErrorTestSuites==0' "$RUNNER_TEMP/r.json"
+          }
+          check "as pushed" 52 0
+          git -C subject apply "$P/test.patch"; check "test alone" 52 1
+          git -C subject apply "$P/fix.patch"; check "test with fix" 53 0
+          git -C subject apply -R "$P/fix.patch"; check "fix removed" 52 1
+      - name: Full Node suite with test and fix
+        if: matrix.part == 'full-node'
+        run: |
+          git -C subject apply "$P/test.patch" "$P/fix.patch"
+          (cd subject/node && npm test -- --silent --json --outputFile "$RUNNER_TEMP/all.json") || true
+          jq -r '"RESULT full Node: \(.numPassedTests) passed, \(.numFailedTests) failed, \(.numPendingTests) skipped"' "$RUNNER_TEMP/all.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -r '.testResults[].assertionResults[] | select(.status=="failed") | "failed: \(.fullName)"' "$RUNNER_TEMP/all.json" | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -e '.success and .numFailedTests==0 and .numRuntimeErrorTestSuites==0' "$RUNNER_TEMP/all.json"
