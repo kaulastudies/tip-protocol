@@ -1,16 +1,16 @@
-name: Public catalog and Node checks
-run-name: Full Node and 64 mutations on 7126f37 with a6975fc for mixed versions
+name: Public activation proof
+run-name: All 64 mutations and full Node with four rule tests on 7126f37
 on:
   push:
-    branches: [trial/catalog-7126f37]
-    paths: [.github/workflows/catalog-7126f37.yml]
+    branches: [trial/gaps-7126f37]
+    paths: [.github/workflows/gaps-7126f37.yml]
 permissions:
   contents: read
 
 jobs:
   evidence:
     if: >-
-      (github.repository == 'kaulastudies/tip-protocol' && github.event.repository.private == false && github.ref_name == 'trial/catalog-7126f37')
+      (github.repository == 'kaulastudies/tip-protocol' && github.event.repository.private == false && github.ref_name == 'trial/gaps-7126f37')
     strategy:
       fail-fast: false
       matrix:
@@ -58,7 +58,23 @@ jobs:
             (cd "$dir" && npm install --no-audit --no-fund --no-package-lock)
             git -C "$dir" diff --exit-code HEAD
           done
-      - name: Run the unmodified Node suite in band
+      - name: Check out the test patch on this branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: lab
+          persist-credentials: false
+      - name: Apply only the four tests to the pinned revision
+        run: |
+          file="node/tests/consensus/deterministic-commit-rules.test.js"
+          change="$GITHUB_WORKSPACE/lab/proof/2026-12-22/activation-tests.patch"
+          sha256sum "$change"
+          git -C subject apply --check "$change"
+          git -C subject apply "$change"
+          git -C subject diff --check
+          test "$(git -C subject diff --name-only)" = "$file"
+          git -C subject diff --numstat
+          cp "subject/$file" "$RUNNER_TEMP/patched.test.js"
+      - name: Run the full Node suite in band with the four added tests
         if: matrix.part == 'full-node'
         working-directory: subject/node
         run: |
@@ -69,7 +85,7 @@ jobs:
           import json, sys, os
           data=json.load(open(sys.argv[1]))
           with open(os.environ["GITHUB_STEP_SUMMARY"],"a") as report:
-              print("## Unmodified Node suite, 7126f37 with default settings.",file=report)
+              print("## Full Node suite with four added rule tests on 7126f37.",file=report)
               for k in ("numPassedTests","numFailedTests","numPendingTests","numTodoTests","numRuntimeErrorTestSuites"):
                   print(k, data[k], flush=True)
                   print("- "+k+" "+str(data[k]),file=report)
@@ -84,6 +100,13 @@ jobs:
                       print("- Failed suite "+suite["name"].split("/node/")[-1], file=report)
           if data["wasInterrupted"] or not data["success"] or data["numFailedTests"] or data["numRuntimeErrorTestSuites"]:
               raise SystemExit(1)
+          if data["numPassedTests"] != 4807 or data["numPendingTests"] != 83:
+              raise SystemExit("Check suite counts against the baseline and four added cases")
+          expected = ["a rejected newer chain leaves the older eligible anchor decidable","a late old-rule retry cannot rewind a frontier advanced across activation","the first eviction after restart keeps the most recent applied anchor ordered","a parked deterministic anchor exposes its missing grandparent for backfill"]
+          titles = [a["title"] for suite in data["testResults"] if suite["name"].endswith("/deterministic-commit-rules.test.js") for a in suite["assertionResults"] if a["status"] == "passed"]
+          if len(titles) != 30 or any(titles.count(t) != 1 for t in expected):
+              raise SystemExit("Missing focused test in full suite")
+          print("Verified all four new tests in the 30 rules")
           FULL
           exit "$rc"
       - name: Run the pinned team catalog and verify each result
@@ -119,7 +142,7 @@ jobs:
               if not unit:
                   raise SystemExit("No unit selection")
               for label, args, passed, skipped, prefix in [
-                  ("unit", unit, 274, 0, None),
+                  ("unit", unit, 278, 0, None),
                   ("scenarios", [scenario], 34, 0, "DET"),
                   ("mixed", [versions, "-t", "mixed"], 7, 7, "VERSIONS")
               ]:
@@ -150,7 +173,7 @@ jobs:
           uncertain, survived = [], []
           for row in results:
               key = row[0]
-              want = {"unit": (274, 0), "scenarios": (34, 0)}
+              want = {"unit": (278, 0), "scenarios": (34, 0)}
               if key in mixed:
                   want["mixed"] = (14, 7)
               valid = len(row) == 4 + len(want) and row[1] in ("KILLED", "SURVIVED")
@@ -176,8 +199,12 @@ jobs:
           if survived:
               raise SystemExit("Undetected changes: " + ", ".join(survived))
           CHECK
-      - name: Verify both source trees were restored
+      - name: Confirm source restoration and test-only diff
         if: always()
         run: |
+          file="node/tests/consensus/deterministic-commit-rules.test.js"
+          git -C subject diff --exit-code HEAD -- node/src node/scripts
+          cmp "$RUNNER_TEMP/patched.test.js" "subject/$file"
+          git -C subject restore -- "$file"
           git -C subject diff --exit-code HEAD
           git -C base diff --exit-code HEAD
