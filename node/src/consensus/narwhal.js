@@ -207,6 +207,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // activation has not come yet. A rising requeue count means this node's
     // certificates often land too late for peers to link them.
     sealed_txs_requeued: 0,
+    own_batch_txs_restored: 0,   // txs of an uncertified own batch put back at start
     sealed_requeue_budget_spent: 0,
     sealed_requeue_before_activation: 0,
   };
@@ -262,6 +263,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
 
     log.notice(`Narwhal started at round ${_currentRound} (committee: ${_getCommittee().length}, registered: ${getNodeCount()}, quorum: ${_getQuorum()})`);
     _rehydrateSealedAwaiting();
+    _restoreOwnBatchTxs();
 
     if (_joinState === "ready") _scheduleNextRound(0);
   }
@@ -343,6 +345,9 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // Soft cap under the genesis validity limit: a round's commit applies in
     // one synchronous event-loop task, so batch size bounds the stall.
     const txs = mempool.drain(Math.min(CONSENSUS.MAX_TXS_PER_CERTIFICATE || BATCH_TX_SOFT_CAP, BATCH_TX_SOFT_CAP));
+
+    // drain() took these off the disk; until a certificate holds them this is their only stored copy.
+    if (txs.length > 0) _keepOwnBatchTxs(_currentRound, txs);
 
     _myBatch = createBatch(_currentRound, nodeId, txs, privateKey);
     _peerBatches.set(nodeId, _myBatch);
@@ -1067,6 +1072,39 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   function _txSettled(txId) {
     if (dag.getTx(txId)) return true;
     return typeof dag.getTxRejection === "function" && !!dag.getTxRejection(txId);
+  }
+
+  const OWN_BATCH_TXS_META_KEY = "narwhal_own_batch_txs";
+
+  function _keepOwnBatchTxs(round, txs) {
+    try {
+      if (typeof dag.setConsensusMeta === "function") dag.setConsensusMeta(OWN_BATCH_TXS_META_KEY, JSON.stringify({ round, txs }));
+    } catch (err) {
+      log.warn(`Round ${round}: could not store own batch txs: ${err.message}`);
+    }
+  }
+
+  /**
+   * At start: txs of the last own batch that no own certificate holds go back
+   * to the front of the mempool. Settled txs (committed or rejected) stay out,
+   * and a sealed batch is left to the sealed recovery above.
+   */
+  function _restoreOwnBatchTxs() {
+    let kept = null;
+    try {
+      const raw = typeof dag.getConsensusMeta === "function" ? dag.getConsensusMeta(OWN_BATCH_TXS_META_KEY) : null;
+      kept = raw ? JSON.parse(raw) : null;
+    } catch (err) {
+      log.warn(`Own batch txs could not be read at start: ${err.message}`);
+      return;
+    }
+    if (!kept || !Array.isArray(kept.txs)) return;
+    const own = typeof dag.getCertificateByAuthorRound === "function" ? dag.getCertificateByAuthorRound(nodeId, kept.round) : null;
+    const sealed = new Set(((own && own.batch && own.batch.txs) || []).map(t => t.tx_id));
+    const open = kept.txs.filter(t => t && t.tx_id && !sealed.has(t.tx_id) && !_txSettled(t.tx_id));
+    const restored = _requeueTxs(open);
+    _metrics.own_batch_txs_restored += restored;
+    if (restored > 0) log.info(`Restored ${restored} txs of the uncertified batch of round ${kept.round} to the mempool`);
   }
 
   /**
