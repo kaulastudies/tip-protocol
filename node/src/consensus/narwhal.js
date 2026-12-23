@@ -557,15 +557,18 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     // pause/carve-out deadlocks cannot form.
     // Soft cap under the genesis validity limit: a round's commit applies in
     // one synchronous event-loop task, so batch size bounds the stall.
-    const txs = mempool.drain(Math.min(CONSENSUS.MAX_TXS_PER_CERTIFICATE || BATCH_TX_SOFT_CAP, BATCH_TX_SOFT_CAP));
+    // Its txs are stored before drain() takes them off the disk: until a
+    // certificate holds them this is their only stored copy, and signing the
+    // batch takes long enough for the process to die in between.
+    const txs = mempool.drain(
+      Math.min(CONSENSUS.MAX_TXS_PER_CERTIFICATE || BATCH_TX_SOFT_CAP, BATCH_TX_SOFT_CAP),
+      (taken) => _keepOwnBatch({ round: _currentRound, txs: taken }),
+    );
 
     const batch = createBatch(_currentRound, nodeId, txs, privateKey, parentHashes);
-    // From the activation the batch is stored before it leaves (as votes_seen
-    // is before an ack), so a restart in this round sends the same one.
-    // Before it only the txs are stored: drain() took them off the disk, and
-    // until a certificate holds them this is their only stored copy.
+    // From the activation the batch itself is stored before it leaves (as
+    // votes_seen is before an ack), so a restart in this round sends the same one.
     if (parentHashes) _keepOwnBatch(batch);
-    else if (txs.length > 0) _keepOwnBatch({ round: _currentRound, txs });
     return _sendOwnBatch(batch, false);
   }
 

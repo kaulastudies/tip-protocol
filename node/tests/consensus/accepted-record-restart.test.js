@@ -122,6 +122,18 @@ async function node(makeStore) {
   };
 }
 
+/** The process dies the moment the records of a batch leave the stored queue: nothing after that is written. */
+function dieAsRecordsLeaveTheQueue(n) {
+  const { dag } = n;
+  const remove = dag.deleteMempoolTxs;
+  n.died = false;
+  dag.deleteMempoolTxs = (ids) => {
+    remove(ids);
+    n.died = true;
+    for (const write of ["setConsensusMeta", "saveMempoolTx", "saveCertificate", "deleteMempoolTxs"]) dag[write] = () => {};
+  };
+}
+
 async function batchedRecord(boot, i) {
   const n = await boot();
   const tx = record(i);
@@ -157,6 +169,24 @@ describe.each(STORES)("records of an uncertified own batch survive a restart (%s
     const s = b.state(tx.tx_id);
     await b.down();
     expect(s).toBe("batched");
+  }, 20000);
+
+  test("a node that dies while it cuts the batch keeps the record", async () => {
+    const boot = await node(makeStore);
+    const a = await boot();
+    const tx = record(5);
+    a.mempool.add(tx);
+    dieAsRecordsLeaveTheQueue(a);
+    a.narwhal.start();
+    a.narwhal.exitSyncMode(999);
+    for (let k = 0; k < 40 && !a.died; k++) await sleep(50);
+    expect(a.died).toBe(true);
+    await a.down();
+    const b = await boot();
+    b.narwhal.start();
+    const s = b.state(tx.tx_id);
+    await b.down();
+    expect(s).toBe("queued");
   }, 20000);
 
   test("a node that stops during a sync keeps the record of its uncertified batch", async () => {
@@ -287,6 +317,26 @@ describe.each(STORES)("the same from the deterministic-commit activation (%s)", 
     await b.down();
     expect(again && again.round).toBe(1401);
     expect(again.parent_hashes).toHaveLength(2);
+  }, 20000);
+
+  test("a node that dies while it cuts the batch keeps the record", async () => {
+    process.env[ENV] = "1";
+    const boot = await node(makeStore);
+    const a = await boot();
+    const tx = record(34);
+    a.mempool.add(tx);
+    dieAsRecordsLeaveTheQueue(a);
+    a.narwhal.start();
+    a.narwhal.exitSyncMode(999);
+    await parents(a);
+    await until(() => a.died);
+    expect(a.died).toBe(true);
+    await a.down();
+    const b = await boot();
+    b.narwhal.start();
+    const s = b.state(tx.tx_id);
+    await b.down();
+    expect(s).toBe("queued");
   }, 20000);
 
   test("a node that stops during a sync keeps the record", async () => {
