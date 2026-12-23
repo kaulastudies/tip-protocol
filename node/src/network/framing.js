@@ -130,4 +130,15 @@ async function* streamFrames(source, onBytes) {
   }
 }
 
-module.exports = { frame, parseLengthPrefixedFrames, readAllFrames, streamFrames };
+/**
+ * Forcibly tear down a stream (abort if the transport supports it, else close),
+ * swallowing errors. Unlike close(), abort tells the other side to stop.
+ */
+function abortStream(stream, err) {
+  try {
+    if (typeof stream.abort === "function") stream.abort(err);
+    else if (typeof stream.close === "function") stream.close();
+  } catch { /* ignore */ }
+}
+
+module.exports = { frame, parseLengthPrefixedFrames, readAllFrames, streamFrames, abortStream };

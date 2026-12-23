@@ -67,7 +67,7 @@ const { getGenesisPayload } = require("../genesis");
 const { resetTakeovers } = require("../services/url-takeovers");
 const { resetRegisteredAgain } = require("../services/registered-again");
 const { encode, decode, bytesToHex, hexToBytes, bytesToUtf8 } = require("../network/proto");
-const { frame: _frame, streamFrames } = require("../network/framing");
+const { frame: _frame, streamFrames, abortStream: _abortStream } = require("../network/framing");
 const { getLogger } = require("../logger");
 
 const log = getLogger("tip.snapshot");
@@ -1921,15 +1921,6 @@ function _emptyHeader(error) {
     anchorBatchHash: Buffer.alloc(0),
     error,
   };
-}
-
-// Forcibly tear down a stream (abort if the transport supports it, else close),
-// swallowing errors. Used to stop a hostile/slow peer mid-download.
-function _abortStream(stream, err) {
-  try {
-    if (typeof stream.abort === "function") stream.abort(err);
-    else if (typeof stream.close === "function") stream.close();
-  } catch { /* ignore */ }
 }
 
 // Yield each length-prefixed frame, bounded by a STALL timeout (re-armed on every
