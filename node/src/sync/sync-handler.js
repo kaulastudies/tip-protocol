@@ -26,16 +26,20 @@
 
 const { CONSENSUS } = require("../../../shared/protocol-constants");
 const { nowMs } = require("../../../shared/time");
-const { SNAPSHOT_SERVE } = require("../../../shared/constants");
+const { SNAPSHOT_DOWNLOAD, SNAPSHOT_SERVE } = require("../../../shared/constants");
 const { createMerkleTree } = require("./merkle-tree");
 const { encode, decode, bytesToHex, hexToBytes } = require("../network/proto");
 const { serializeCertificate, deserializeCertificate } = require("../consensus/certificate-codec");
-const { frame, parseLengthPrefixedFrames } = require("../network/framing");
+const { frame, parseLengthPrefixedFrames, abortStream } = require("../network/framing");
 const { getLogger } = require("../logger");
 
 const log = getLogger("tip.sync");
 
 const SYNC_PROTOCOL = "/tip/sync/1.0.0";
+
+// A frame goes out in slices, so a large certificate on a thin link still
+// shows progress to the stall timer. Node-local; the bytes on the wire are the same.
+const SERVE_SLICE_BYTES = 64 * 1024;
 
 /**
  * Create the sync handler.
@@ -141,13 +145,15 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
    * critical once the DAG gets large enough that the encoded aggregate
    * would approach or exceed 16 MB.
    */
-  const _serving = new Map();   // remotePeer → until ms: cert tail streaming, or its tail still draining
+  const _activeServes = new Map();   // remotePeer → cert tails streaming now; a peer that gave up asks again, so they can overlap
+  const _draining = new Map();       // remotePeer → until ms: a sent tail still draining
 
   function isServingTo(peerId) {
-    const until = _serving.get(peerId);
+    if (_activeServes.has(peerId)) return true;
+    const until = _draining.get(peerId);
     if (until === undefined) return false;
     if (nowMs() < until) return true;
-    _serving.delete(peerId);
+    _draining.delete(peerId);
     return false;
   }
 
@@ -216,9 +222,11 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
     // A long tail over a thin link is a bulk transfer like a snapshot: the
     // joiner's pings queue behind it, so liveness verdicts on it stand down.
     const startedAt = nowMs();
-    _serving.set(remotePeer, Number.MAX_SAFE_INTEGER);
+    let sent = false;
+    _draining.delete(remotePeer);   // this serve now speaks for the link, not the grace of an earlier one
+    _activeServes.set(remotePeer, (_activeServes.get(remotePeer) || 0) + 1);
     try {
-    await _sendFramedResponse(stream, remotePeer, {
+    sent = await _sendFramedResponse(stream, remotePeer, {
       header: {
         fromRound, toRound: latestRound, latestRound,
         merkleRoot: hexToBytes(currentMerkleRoot),
@@ -243,13 +251,18 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
       footer: () => ({ certCount: certsSent, merkleRoot: hexToBytes(currentMerkleRoot) }),
     });
 
-    log.info(`Sync: sent ${certsSent} certificates (rounds ${fromRound}-${latestRound})`);
+    if (sent) log.info(`Sync: sent ${certsSent} certificates (rounds ${fromRound}-${latestRound})`);
     } finally {
+      const left = _activeServes.get(remotePeer) - 1;
+      if (left > 0) _activeServes.set(remotePeer, left); else _activeServes.delete(remotePeer);
+    }
+    // Nothing drains to a peer that stopped reading or reset the stream: free it now.
+    if (sent) {
       // "sent" is handed to the kernel; keep standing down while the tail drains at this serve's rate.
       const rate = (certsSent * 8192) / Math.max(1, nowMs() - startedAt);
       const drainMs = Math.min(SNAPSHOT_SERVE.DRAIN_GRACE_MAX_MS,
         Math.max(SNAPSHOT_SERVE.DRAIN_GRACE_MIN_MS, SNAPSHOT_SERVE.INFLIGHT_BOUND_BYTES / Math.max(rate, 1e-6)));
-      _serving.set(remotePeer, nowMs() + drainMs);
+      _draining.set(remotePeer, nowMs() + drainMs);
     }
   }
 
@@ -257,16 +270,41 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
    * Emit a framed sync response: header + optional cert-stream + footer.
    * Pulled out of _handleIncomingSync to keep the request-handling flow
    * readable and to make the frame sequence easy to test in isolation.
+   * Ends when the peer takes no bytes for SNAPSHOT_DOWNLOAD.STALL_MS: a pending
+   * sink() has no bound of its own, and aborting a stream whose connection
+   * already died need not settle it, so the write races the stall as well.
    *
    * @param stream                      libp2p stream
    * @param remotePeer                  peer ID for logging
    * @param opts.header                 SyncResponseHeader payload (camelCase field names)
    * @param opts.certsGenerator         optional generator<Certificate> — null if snapshot_required/error
    * @param opts.footer                 SyncResponseFooter payload, or () => payload for lazy construction
+   * @returns {Promise<boolean>}        true when the whole response was handed over
    */
   async function _sendFramedResponse(stream, remotePeer, { header, certsGenerator, footer }) {
+    let giveUp;
+    const stalled = new Promise((_resolve, reject) => { giveUp = reject; });
+    stalled.catch(() => { /* observed via the race below */ });
+    let stallTimer = null;
+    let over = false;
+    const armStall = () => {
+      clearTimeout(stallTimer);
+      if (over) return;   // a sink left behind may still pull frames
+      stallTimer = setTimeout(() => {
+        const err = new Error(`peer stopped reading, no bytes taken for ${SNAPSHOT_DOWNLOAD.STALL_MS}ms`);
+        abortStream(stream, err);
+        giveUp(err);
+      }, SNAPSHOT_DOWNLOAD.STALL_MS);
+      stallTimer.unref?.();
+    };
+    const bounded = async function* (frames) {
+      for await (const buf of frames) {
+        for (let i = 0; i < buf.length; i += SERVE_SLICE_BYTES) { armStall(); yield buf.subarray(i, i + SERVE_SLICE_BYTES); }
+      }
+    };
+    armStall();
     try {
-      await stream.sink((async function* () {
+      await Promise.race([stream.sink(bounded((async function* () {
         yield frame(encode("SyncResponseHeader", header));
 
         if (typeof certsGenerator === "function") {
@@ -277,9 +315,14 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
 
         const footerPayload = typeof footer === "function" ? footer() : footer;
         yield frame(encode("SyncResponseFooter", footerPayload));
-      })());
+      })())), stalled]);
+      return true;
     } catch (err) {
       log.warn(`Sync: stream write failed to ${remotePeer}: ${err.message}`);
+      return false;
+    } finally {
+      over = true;
+      clearTimeout(stallTimer);
     }
   }
 
@@ -359,7 +402,6 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
       const armStall = () => {
         clearTimeout(timeoutHandle);
         timeoutHandle = setTimeout(() => {
-          try { stream.close(); } catch { /* ignore — forces the for-await below to end */ }
           rejectStall(new Error(`sync stalled, no bytes for ${totalTimeoutMs}ms`));
         }, totalTimeoutMs);
       };
@@ -385,6 +427,9 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
         chunks = await Promise.race([readPromise, timeoutPromise]);
       } catch (err) {
         clearTimeout(timeoutHandle);
+        // close() alone leaves the peer writing to a reader that is gone; abort
+        // stops it, and ends the read loop above.
+        abortStream(stream, err);
         log.warn(`Sync: read failed from ${peerId.slice(0, 12)}: ${err.message}`);
         return { imported: 0, fromRound, toRound: fromRound, peerLatestRound: 0 };
       }
