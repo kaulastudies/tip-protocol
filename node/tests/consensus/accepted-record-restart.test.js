@@ -301,6 +301,24 @@ describe.each(STORES)("the same from the deterministic-commit activation (%s)", 
     expect(got).toEqual([[batch.hash], false]);
   }, 20000);
 
+  test("the batch is stored once, while its record is still in the stored queue", async () => {
+    process.env[ENV] = "1";
+    const boot = await node(makeStore);
+    const a = await boot();
+    const steps = [];
+    const { setConsensusMeta, deleteMempoolTxs } = a.dag;
+    const tx = record(35);
+    a.dag.setConsensusMeta = (key, value) => { if (key === "narwhal_own_batch" && value.includes(tx.tx_id)) steps.push("stored"); setConsensusMeta(key, value); };
+    a.dag.deleteMempoolTxs = (ids) => { if (ids.includes(tx.tx_id)) steps.push("left the queue"); deleteMempoolTxs(ids); };
+    a.mempool.add(tx);
+    a.narwhal.start();
+    a.narwhal.exitSyncMode(999);
+    await parents(a);
+    await until(() => a.sentIn(tx.tx_id));
+    await a.down();
+    expect(steps).toEqual(["stored", "left the queue"]);
+  }, 20000);
+
   // 1: the batch was cut under the new rule. 1001: it was cut in the last round before it.
   test.each([["", "1"], [", past the activation", "1001"]])("back at a later round%s: the record is batched again", async (_l, activation) => {
     process.env[ENV] = activation;
