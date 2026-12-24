@@ -417,6 +417,12 @@ class KnexAdapter {
 
   // ── Startup ────────────────────────────────────────────────────────────────
 
+  /** Open one connection: tells a database that is not up yet from one that refuses a migration. */
+  async connect() {
+    const { client } = this.knex;
+    await client.releaseConnection(await client.acquireConnection());
+  }
+
   async migrate() {
     await this.knex.migrate.latest();
     await this._hydrate();
@@ -1931,6 +1937,7 @@ class KnexAdapter {
   }
 
   getCommit(round) { return this.mirror.getCommit(round); }
+  getCommitAtOrBefore(round) { return this.mirror.getCommitAtOrBefore(round); }
   getLatestCommit() { return this.mirror.getLatestCommit(); }
   getCommitsFromRound(from) { return this.mirror.getCommitsFromRound(from); }
   getCommitsInRoundRange(from, to, limit) { return this.mirror.getCommitsInRoundRange(from, to, limit); }
