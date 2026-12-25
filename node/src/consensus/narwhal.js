@@ -533,10 +533,10 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
 
     let parentHashes;
     if (parentsBoundAt(_currentRound)) {
-      // A batch this node already signed for this round (before a restart) is
-      // sent again as it was: peers that acked or hold it refuse any other
-      // batch for (round, this node), and with the parents in the hash a
-      // fresh batch would almost never match.
+      // A batch this node already signed for this round (before a restart, or
+      // before the round began again) is sent again as it was: peers that acked
+      // or hold it refuse any other batch for (round, this node), and with the
+      // parents in the hash a fresh batch would almost never match.
       const kept = _keptOwnBatch(_currentRound);
       // Its txs went back to the mempool at start; they leave in this batch.
       if (kept) mempool.remove((kept.txs || []).map(t => t.tx_id));
@@ -645,8 +645,12 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
   // Round of the stored own batch (undefined: not known), so a batch attempt for
   // another round skips reading back and parsing up to 2 MB.
   let _keptRound;
+  // The last batch signed from the activation on. A round that begins again (its
+  // certificate could not be stored) sends this one, stored or not.
+  let _signedBatch = null;
 
   function _keepOwnBatch(batch) {
+    if (batch.hash) _signedBatch = batch;
     try {
       if (typeof dag.setConsensusMeta === "function") dag.setConsensusMeta(OWN_BATCH_META_KEY, JSON.stringify(batch));
       _keptRound = batch.round;
@@ -681,8 +685,12 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     if (restored > 0) log.info(`Restored ${restored} txs of the uncertified batch of round ${kept.round} to the mempool`);
   }
 
-  /** This node's stored batch for round r (a check of hash and signature included), or null. */
+  /** The batch this node already signed for round r: this process's, or the stored one (hash and signature checked), or null. */
   function _keptOwnBatch(r) {
+    if (_signedBatch && _signedBatch.round === r) {
+      if (_keptRound !== r) _keepOwnBatch(_signedBatch);   // the database refused it before
+      return _signedBatch;
+    }
     if (_keptRound !== undefined && _keptRound !== r) return null;
     let raw = null;
     try { raw = typeof dag.getConsensusMeta === "function" ? dag.getConsensusMeta(OWN_BATCH_META_KEY) : null; } catch { return null; }
@@ -702,7 +710,7 @@ function createNarwhal({ dag, mempool, network, config, getNodeKey, getNodeCount
     _peerBatches.set(nodeId, _myBatch);
     if (resent) {
       _metrics.own_batches_resent++;
-      log.info(`Round ${_currentRound}: sending again the batch signed before a restart (${txs.length} txs)`);
+      log.info(`Round ${_currentRound}: sending again the batch already signed for it (${txs.length} txs)`);
     }
 
     // Broadcast batch on MEMPOOL topic (separate from certificates)
