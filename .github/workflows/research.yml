@@ -1,0 +1,45 @@
+# Proves every finding in research/findings.json: its tests fail without the change and pass with it.
+name: Research proofs
+
+on:
+  push:
+    branches: [trial/research-record]
+
+permissions:
+  contents: read
+
+jobs:
+  list:
+    runs-on: ubuntu-latest
+    outputs:
+      ids: ${{ steps.ids.outputs.ids }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: ids
+        run: echo "ids=$(jq -c '[.[].id]' research/findings.json)" >> "$GITHUB_OUTPUT"
+
+  prove:
+    name: ${{ matrix.id }}
+    needs: list
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        id: ${{ fromJSON(needs.list.outputs.ids) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: |
+          set -o pipefail
+          node research/prove.mjs "$ID" | tee -a "$GITHUB_STEP_SUMMARY"
+        env:
+          ID: ${{ matrix.id }}

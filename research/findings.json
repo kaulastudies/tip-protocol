@@ -1,0 +1,235 @@
+[
+  {
+    "id": "key-history-sqlite",
+    "title": "A profile update after a key change no longer rewrites the earlier keys (SQLite)",
+    "before": "dffca2d823fe43458ada81caf2296034c3081d87",
+    "after": "9531caf772018207f5d9fffd950e1030768c91c6",
+    "tests": [
+      "node/tests/consensus/update-profile-after-rotation.test.js",
+      "node/tests/store-conformance.test.js"
+    ],
+    "expected": {
+      "without": {
+        "failed": 2,
+        "passed": 84
+      },
+      "with": {
+        "failed": 0,
+        "passed": 86
+      }
+    }
+  },
+  {
+    "id": "no-show-escalation",
+    "title": "A review that nobody decided closes, also when its author had escalated it by hand",
+    "before": "14f71521dd5b56531030d15812fd13d3abbda477",
+    "after": "6a923613014fd92c6d2e710d52bf277d039782f8",
+    "tests": [
+      "node/tests/consensus/prescan-review-close.test.js"
+    ],
+    "expected": {
+      "without": {
+        "failed": 4,
+        "passed": 30
+      },
+      "with": {
+        "failed": 0,
+        "passed": 34
+      }
+    }
+  },
+  {
+    "id": "records-after-restart",
+    "title": "Records that a node has accepted survive its restart",
+    "before": "fcf0053b6def78cd167ce1e72e07e5e972ae8a40",
+    "after": "4b4d5f40243126318d1d87b6685d457589f07486",
+    "tests": [
+      "node/tests/consensus/accepted-record-restart.test.js"
+    ],
+    "expected": {
+      "without": {
+        "failed": 11,
+        "passed": 3
+      },
+      "with": {
+        "failed": 0,
+        "passed": 14
+      }
+    }
+  },
+  {
+    "id": "compare-history",
+    "title": "The history check cannot say SAME after comparing nothing",
+    "before": "56f74ec08877fb05549087ffe7164e01996b028c",
+    "after": "d7d145783622025960ecc1ef1e1350be2d0e7047",
+    "tests": [
+      "node/tests/consensus/history-digest.test.js"
+    ],
+    "expected": {
+      "without": {
+        "failed": 3,
+        "passed": 7
+      },
+      "with": {
+        "failed": 0,
+        "passed": 10
+      }
+    }
+  },
+  {
+    "id": "records-after-repair",
+    "title": "A record that a snapshot repair removed is proposed again",
+    "before": "61db3b4cda549d1f667e91fa5ad69f0438ffca1b",
+    "after": "a51439a3deb0137bc860d8592102a1b0069a357f",
+    "tests": [
+      "node/tests/sync/snapshot-requeue.test.js"
+    ],
+    "expected": {
+      "without": {
+        "failed": 5,
+        "passed": 3
+      },
+      "with": {
+        "failed": 0,
+        "passed": 8
+      }
+    }
+  },
+  {
+    "id": "stalled-sync",
+    "title": "A sync to a peer that stops reading ends after 60 seconds, so the peer can connect again",
+    "before": "3e2de3127ef93e7e3fe22b2be93fe50bc5b4b3f0",
+    "after": "d677a27b1f2a440b049a3c8c8ffa3dbf9f9f0993",
+    "tests": [
+      "node/tests/sync/sync-serve-stall.test.js"
+    ],
+    "expected": {
+      "without": {
+        "failed": 7,
+        "passed": 2
+      },
+      "with": {
+        "failed": 0,
+        "passed": 9
+      }
+    }
+  },
+  {
+    "id": "configured-database",
+    "title": "A node that cannot open its database stops, instead of starting a new chain",
+    "before": "a51439a3deb0137bc860d8592102a1b0069a357f",
+    "after": "1fc7adde3b10595ca5e4e8b4a2d003885f5ef325",
+    "tests": [
+      "node/tests/db/configured-database.test.js",
+      "node/tests/store-conformance.test.js"
+    ],
+    "expected": {
+      "without": {
+        "failed": 9,
+        "passed": 85
+      },
+      "with": {
+        "failed": 0,
+        "passed": 94
+      }
+    }
+  },
+  {
+    "id": "restart-catch-up",
+    "title": "A restarted node that is only behind fetches what it missed, not the whole state",
+    "before": "a51439a3deb0137bc860d8592102a1b0069a357f",
+    "after": "13e1409f8372612821b054b0c0d0c3c91af63165",
+    "tests": [
+      "node/tests/consensus/certificate-catch-up.test.js",
+      "node/tests/db/knex-adapter-history-replace.test.js",
+      "node/tests/store-conformance.test.js",
+      "node/tests/sync/snapshot-requeue.test.js"
+    ],
+    "expected": {
+      "without": {
+        "failed": 23,
+        "passed": 113
+      },
+      "with": {
+        "failed": 0,
+        "passed": 136
+      }
+    }
+  },
+  {
+    "id": "issue-291",
+    "title": "An ID longer than 30 characters is refused, not shortened",
+    "before": "a51439a3deb0137bc860d8592102a1b0069a357f",
+    "after": "bfb67daa98ef7cd5615d497b0d67af87cf119d95",
+    "tests": [
+      "node/tests/shared/gov-id-encoding.test.js"
+    ],
+    "expected": {
+      "without": {
+        "failed": 5,
+        "passed": 9
+      },
+      "with": {
+        "failed": 0,
+        "passed": 14
+      }
+    }
+  },
+  {
+    "id": "issue-29",
+    "title": "On SQLite, two joining nodes can load the snapshot at the same time",
+    "before": "a51439a3deb0137bc860d8592102a1b0069a357f",
+    "after": "29664675ac90b816ebd2e8878619474a7c2079f8",
+    "tests": [
+      "node/tests/sync/snapshot-two-joiners.test.js"
+    ],
+    "expected": {
+      "without": {
+        "failed": 7,
+        "passed": 0
+      },
+      "with": {
+        "failed": 0,
+        "passed": 7
+      }
+    }
+  },
+  {
+    "id": "older-database",
+    "title": "The first start on an older release's database resumes where the node really stood",
+    "before": "a51439a3deb0137bc860d8592102a1b0069a357f",
+    "after": "9d189dba82da539a89e87c1b2b56ba27ad73460e",
+    "tests": [
+      "node/tests/consensus/older-store.test.js"
+    ],
+    "expected": {
+      "without": {
+        "failed": 10,
+        "passed": 2
+      },
+      "with": {
+        "failed": 0,
+        "passed": 12
+      }
+    }
+  },
+  {
+    "id": "one-batch-per-round",
+    "title": "On SQLite, a round that begins again sends the batch already signed for it",
+    "before": "a51439a3deb0137bc860d8592102a1b0069a357f",
+    "after": "5b1efa997deb06edb2b641751ec2b1fae78bd293",
+    "tests": [
+      "node/tests/consensus/one-batch-per-round.test.js"
+    ],
+    "expected": {
+      "without": {
+        "failed": 2,
+        "passed": 1
+      },
+      "with": {
+        "failed": 0,
+        "passed": 3
+      }
+    }
+  }
+]
