@@ -2907,6 +2907,16 @@ class SQLiteStore {
   }
 
   /**
+   * The rows of a prepared statement, on a cursor of their own. A statement
+   * has one cursor. A snapshot is sent row by row, and in between a second
+   * joiner, a state root or /metrics may read the same table. On a shared
+   * statement that ends with "This statement is busy executing a query".
+   */
+  _rows(name, ...args) {
+    return this.db.prepare(this._stmts[name].source).iterate(...args);
+  }
+
+  /**
    * Reclaim up to `maxPages` free pages back to the filesystem. Called from
    * bullshark after cert GC so the DB file actually shrinks. Safe to call
    * even when no pages are free (no-op in that case).
@@ -4394,7 +4404,7 @@ class SQLiteStore {
     }));
   }
   *iterateEntityKeys() {
-    for (const r of this._stmts.iterateEntityKeys.iterate()) yield r;
+    for (const r of this._rows("iterateEntityKeys")) yield r;
   }
   clearEntityKeys() { this._stmts.clearEntityKeys.run(); }
 
@@ -4438,7 +4448,7 @@ class SQLiteStore {
   // §69 — bounded iterator over certs in [fromRound, toRound] inclusive.
   // See MemoryStore version for the contract.
   *iterateCertsByRoundRange(fromRound, toRound) {
-    for (const row of this._stmts.getCertsByRoundRange.iterate(fromRound, toRound)) {
+    for (const row of this._rows("getCertsByRoundRange", fromRound, toRound)) {
       yield this._parseCert(row);
     }
   }
@@ -4539,7 +4549,7 @@ class SQLiteStore {
     return row ? this._parseRotation(row) : null;
   }
   *getRotationsFromGenesis() {
-    for (const row of this._stmts.getRotationsFromGenesis.iterate()) {
+    for (const row of this._rows("getRotationsFromGenesis")) {
       yield this._parseRotation(row);
     }
   }
@@ -4822,7 +4832,7 @@ class SQLiteStore {
       yield { table: "nodes", row: raw ? r : _canonNode(r) };
     }
     // GH #60 — entity_keys participates in state_merkle_root.
-    for (const r of this._stmts.iterateEntityKeys.iterate()) {
+    for (const r of this._rows("iterateEntityKeys")) {
       yield { table: "entity_keys", row: _canonEntityKey(r) };
     }
     for (const r of db.prepare("SELECT * FROM prescan_reviews ORDER BY review_id").iterate()) {
@@ -4835,7 +4845,7 @@ class SQLiteStore {
     }
     // #39 — protocol_params (param_key, effective_from_height) order matches
     // the MemoryStore composite sort so both backends emit identical bytes.
-    for (const r of this._stmts.iterateProtocolParams.iterate()) {
+    for (const r of this._rows("iterateProtocolParams")) {
       yield { table: "protocol_params", row: _canonProtocolParam(r) };
     }
     // #75 rotation_participation is INTENTIONALLY excluded — see MemoryStore
@@ -4900,7 +4910,7 @@ class SQLiteStore {
 
   // RP-snapshot iterator — see MemoryStore.iterateRotationParticipationForSnapshot.
   *iterateRotationParticipationForSnapshot() {
-    for (const r of this._stmts.iterateRotationParticipation.iterate()) {
+    for (const r of this._rows("iterateRotationParticipation")) {
       yield _canonRotationParticipation(r);
     }
   }
