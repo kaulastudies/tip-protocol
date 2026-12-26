@@ -17,7 +17,7 @@ Each finding is shown the same way. We run the same tests twice: on TIP's code w
 | `issue-291` | An ID longer than 30 characters is refused, not shortened | 5 fail | 14 pass | Public trial, all checks green | trial 22 here |
 | `issue-29` | On SQLite, two joining nodes can load the snapshot at the same time | 7 fail | 7 pass | Public trial, all checks green | trial 23 here |
 | `one-batch-per-round` | On SQLite, a round that begins again sends the batch already signed for it | 2 fail | 3 pass | Public trial, all checks green | trial 25 here |
-| `older-database` | The first start on an older release's database resumes where the node really stood | 10 fail | 12 pass | Public trial, one open check | trial 24 here |
+| `older-database` | The first start on an older release's database resumes where the node really stood | 10 fail | 12 pass | Public trial, green on the second run | trial 24 here |
 
 "Fail" counts the tests that fail without the change. "Pass" counts all tests in the same files with it.
 
@@ -37,5 +37,5 @@ It needs Node 24 and git. It works in a temporary copy and changes nothing in th
 - These are tests on one machine, not the live network. We have no access to TIP's test cluster.
 - `issue-29` and `one-batch-per-round` happen only on SQLite. A node on Postgres is not concerned.
 - `issue-291` is small: no ID document that we know has more than 30 letters and digits.
-- `older-database`: in its first full run here, 8 of 9 checks passed. One older test, where a network grows from one node to two, waited 60 seconds and stopped. It then passed 15 of 15 times on our machine, and 15 of 15 on TIP main. A slow test machine is likely, but not proven.
+- `older-database`: in its first full run here, 8 of 9 checks passed. One older test, where a network grows from one node to two, waited 60 seconds and stopped. That check passed when it ran again, and the test passed 15 of 15 times on our machine, with the change and also on TIP main. A slow test machine is likely, but not proven.
 - A pull request in review, or a trial, is a proposal. The team decides.
