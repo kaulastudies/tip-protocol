@@ -468,6 +468,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
    *     the old rule applied, and the committed round its vote round (also
    *     marking every stored certificate at or below it, as a restart did
    *     before, left those certificates' records unapplied on that node).
+   * A store that an older release wrote has neither key: _adoptOlderStore.
    * With no activation set (the release default) this does nothing.
    */
   function _initDeterministicCursor() {
@@ -476,6 +477,7 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
     const meta = (k) => (dag.getConsensusMeta ? dag.getConsensusMeta(k) : null);
     let anchorHash = null, resumeRound = NaN, underRule = false, wave = NaN;
     try {
+      if (meta("det_last_applied_wave") == null && meta("det_prev_anchor") == null) _adoptOlderStore(W);
       wave = Number(meta("det_last_applied_wave"));
       anchorHash = meta("det_last_applied_anchor");
       if (Number.isSafeInteger(wave) && wave >= W && anchorHash) {
@@ -501,6 +503,36 @@ function createBullshark({ dag, getNodeIds, onOrderedTxs, proposer, onMissingCer
       if (Number.isSafeInteger(ts) && ts > _lastAnchorTimestamp) _lastAnchorTimestamp = ts;
     }
     log.info(`Deterministic commit: resumed after round ${_lastCommittedRound} (${underRule ? "rule" : "before the rule"}), ${_orderedCertHashes.size} certificates ordered`);
+  }
+
+  /**
+   * First start of this release on a store that an older one wrote. That release kept no word
+   * of its last anchor, but its records tell where it stands: an anchor with an unapplied record
+   * in its history was not applied here, so the newest one without is the point to resume from.
+   * With none unapplied, every stored certificate stays ordered, as before.
+   */
+  function _adoptOlderStore(W) {
+    // Past the activation (it took a snapshot there, its own certificates end before): the rule
+    // starts at its first wave, over records that are applied already. So does the anchor count:
+    // the old count never gets above W, the snapshot's is.
+    if (_consensusIndex > W) { _consensusIndex = W; return; }
+    const latest = dag.getLatestRound();
+    const from = Math.max(1, latest - CONSENSUS.GC_DEPTH);
+    const isOpen = (tx) => tx && tx.tx_id && !dag.getTx(tx.tx_id) && !dag.getTxRejection(tx.tx_id);
+    const open = new Set();   // certificates with an unapplied record in their history
+    for (let r = from; r <= latest; r++) {
+      for (const c of dag.getCertificatesByRound(r)) {
+        if ((c.parent_hashes || []).some((h) => open.has(h)) || ((c.batch && c.batch.txs) || []).some(isOpen)) open.add(c.hash);
+      }
+    }
+    if (open.size === 0) return;
+    for (let r = latest - (latest % 2); r > from; r -= 2) {
+      const anchor = _anchorAt(r);
+      if (!anchor || open.has(anchor.hash)) continue;
+      dag.setConsensusMeta("det_prev_anchor", anchor.hash);
+      dag.setConsensusMeta("det_prev_anchor_round", r);
+      return;
+    }
   }
 
   /**
