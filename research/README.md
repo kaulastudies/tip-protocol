@@ -4,20 +4,20 @@ Rama Chandra, 27 December 2026. Base for the newest work: TIP main `a51439a3`, n
 
 The TIP team reported some of these faults, and we found the others. Each one is shown the same way. We run the same tests twice: on TIP's code without the change, where they must fail, and with the change, where they must pass. The run in GitHub Actions ("Research proofs") does this in public, and it fails if a number differs from the table.
 
-| Finding | What is right with the change | Without it | With it | State | Where |
-|---|---|---|---|---|---|
-| `key-history-sqlite` | A profile update after a key change no longer rewrites the earlier keys (SQLite) | 2 fail | 86 pass | Merged into TIP, 15 December | pull request 424, issue 420 |
-| `no-show-escalation` | A review that nobody decided closes, also when its author had escalated it by hand | 4 fail | 34 pass | Merged into TIP, node 2.9.27 | pull request 436 |
-| `compare-history` | The history check cannot say SAME after comparing nothing | 3 fail | 10 pass | Merged into TIP, 23 December | pull request 475 |
-| `records-after-restart` | Records that a node has accepted survive its restart | 11 fail | 14 pass | Merged into TIP, 23 December | pull request 474, issue 472 |
-| `records-after-repair` | A record that a snapshot repair removed is proposed again | 5 fail | 8 pass | Merged into TIP, 24 December | pull request 484 |
-| `configured-database` | A node that cannot open its database stops, instead of starting a new chain | 9 fail | 94 pass | In review on TIP | pull request 487, issue 485 |
-| `restart-catch-up` | A restarted node that is only behind fetches what it missed, not the whole state | 23 fail | 136 pass | In review on TIP | pull request 488, issue 472 |
-| `stalled-sync` | A sync to a peer that stops reading ends after 60 seconds, so the peer can connect again | 7 fail | 9 pass | Solved by the team in its own way | issue 478, trial 11 here |
-| `issue-291` | An ID longer than 30 characters is refused, not shortened | 5 fail | 14 pass | Public trial, all checks green | trial 22 here |
-| `issue-29` | On SQLite, two joining nodes can load the snapshot at the same time | 7 fail | 7 pass | Public trial, all checks green | trial 23 here |
-| `one-batch-per-round` | On SQLite, a round that begins again sends the batch already signed for it | 2 fail | 3 pass | Public trial, all checks green | trial 25 here |
-| `older-database` | The first start on an older release's database resumes where the node really stood | 10 fail | 12 pass | Public trial, green on the second run | trial 24 here |
+| Finding | What is right with the change | Why it matters | Without it | With it | State | Where |
+|---|---|---|---|---|---|---|
+| `key-history-sqlite` | A profile update after a key change no longer rewrites the earlier keys (SQLite) | Without the old keys, a person's older signatures can no longer be checked properly. | 2 fail | 86 pass | Merged into TIP, 15 December | pull request 424, issue 420 |
+| `no-show-escalation` | A review that nobody decided closes, also when its author had escalated it by hand | An author's post could stay stuck in review for good. | 4 fail | 34 pass | Merged into TIP, node 2.9.27 | pull request 436 |
+| `compare-history` | The history check cannot say SAME after comparing nothing | A tool that says SAME without comparing gives false safety. | 3 fail | 10 pass | Merged into TIP, 23 December | pull request 475 |
+| `records-after-restart` | Records that a node has accepted survive its restart | A lost revocation means that a stopped agent or person stays active. | 11 fail | 14 pass | Merged into TIP, 23 December | pull request 474, issue 472 |
+| `records-after-repair` | A record that a snapshot repair removed is proposed again | A record that only this node held would disappear during a repair. | 5 fail | 8 pass | Merged into TIP, 24 December | pull request 484 |
+| `configured-database` | A node that cannot open its database stops, instead of starting a new chain | The node said ok on an empty chain, so nobody would notice. | 9 fail | 94 pass | In review on TIP | pull request 487, issue 485 |
+| `restart-catch-up` | A restarted node that is only behind fetches what it missed, not the whole state | Loading the whole state for a few seconds away gets slower as TIP grows. | 23 fail | 136 pass | In review on TIP | pull request 488, issue 472 |
+| `stalled-sync` | A sync to a peer that stops reading ends after 60 seconds, so the peer can connect again | One silent connection blocked a node until someone restarted it. | 7 fail | 9 pass | Solved by the team in its own way | issue 478, trial 11 here |
+| `issue-291` | An ID longer than 30 characters is refused, not shortened | Two long IDs could become one number, and the second person is refused. | 5 fail | 14 pass | Public trial, all checks green | trial 22 here |
+| `issue-29` | On SQLite, two joining nodes can load the snapshot at the same time | The second node could not finish joining. | 7 fail | 7 pass | Public trial, all checks green | trial 23 here |
+| `one-batch-per-round` | On SQLite, a round that begins again sends the batch already signed for it | A busy database could make a small network stand still. | 2 fail | 3 pass | Public trial, all checks green | trial 25 here |
+| `older-database` | The first start on an older release's database resumes where the node really stood | After an update, one node could differ from the others. | 10 fail | 12 pass | Public trial, green on the second run | trial 24 here |
 
 "Fail" counts the tests that fail without the change. "Pass" counts all tests in the same files with it.
 
