@@ -1,8 +1,8 @@
-# Research record: faults we found in TIP, and the proof for each
+# Research record: twelve faults in TIP, and the proof for each
 
 Rama Chandra, 27 December 2026. Base for the newest work: TIP main `a51439a3`, node 2.10.0.
 
-Each finding is shown the same way. We run the same tests twice: on TIP's code without the change, where they must fail, and with the change, where they must pass. The run in GitHub Actions ("Research proofs") does this in public, and it fails if a number differs from the table.
+The TIP team reported some of these faults, and we found the others. Each one is shown the same way. We run the same tests twice: on TIP's code without the change, where they must fail, and with the change, where they must pass. The run in GitHub Actions ("Research proofs") does this in public, and it fails if a number differs from the table.
 
 | Finding | What is right with the change | Without it | With it | State | Where |
 |---|---|---|---|---|---|
