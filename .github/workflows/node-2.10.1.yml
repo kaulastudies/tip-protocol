@@ -1,0 +1,81 @@
+# Tests node 2.10.1 on Postgres and on three real nodes. See research/node-2.10.1/README.md.
+name: Node 2.10.1 check
+
+on:
+  push:
+    branches: [trial/node-2.10.1-check]
+
+permissions:
+  contents: read
+
+jobs:
+  storage:
+    name: Storage tests on Postgres (${{ matrix.which }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        which: [new, ours]
+    services:
+      postgres: &postgres
+        image: postgres:16
+        env:
+          POSTGRES_USER: tip
+          POSTGRES_DB: tip_test
+          POSTGRES_PASSWORD: local-test-only
+        ports: ['127.0.0.1:5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U tip -d tip_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - &node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - &prepare
+        run: research/node-2.10.1/prepare.sh "$RUNNER_TEMP/net"
+      - name: Run seven storage and restart files
+        env:
+          WHICH: ${{ matrix.which }}
+          DB_DRIVER: postgres
+          DB_HOST: 127.0.0.1
+          DB_PORT: '5432'
+          DB_NAME: tip_test
+          DB_USER: tip
+          DB_PASSWORD: local-test-only
+          TIP_CONFORMANCE_PG: '1'
+        run: >-
+          cd "$RUNNER_TEMP/net/$WHICH/node" && npm test -- --runTestsByPath
+          tests/db/odd-rows.test.js tests/db/stored-text.test.js tests/lib/record-shape.test.js
+          tests/store-conformance.test.js tests/db/knex-adapter-committee.test.js
+          tests/db/knex-adapter-snapshot.test.js tests/consensus/accepted-record-restart.test.js
+
+  rolling:
+    name: Three nodes (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: 2.10.1 on Postgres, run: new postgres }
+          - { name: with our four changes and the new commit rule, run: ours postgres 121 }
+          - { name: 2.10.1 on SQLite, run: new sqlite }
+    services:
+      postgres: *postgres
+    steps:
+      - *checkout
+      - *node
+      - *prepare
+      - env:
+          RUN: ${{ matrix.run }}
+        run: |
+          read -ra args <<< "$RUN"
+          python3 research/node-2.10.1/rolling.py "$RUNNER_TEMP/net" "${args[@]}"
