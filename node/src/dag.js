@@ -2889,16 +2889,6 @@ class SQLiteStore {
   }
 
   /**
-   * The rows of a prepared statement, on a cursor of their own. A statement
-   * has one cursor. A snapshot is sent row by row, and in between a second
-   * joiner, a state root or /metrics may read the same table. On a shared
-   * statement that ends with "This statement is busy executing a query".
-   */
-  _rows(name, ...args) {
-    return this.db.prepare(this._stmts[name].source).iterate(...args);
-  }
-
-  /**
    * Reclaim up to `maxPages` free pages back to the filesystem. Called from
    * bullshark after cert GC so the DB file actually shrinks. Safe to call
    * even when no pages are free (no-op in that case).
@@ -3078,6 +3068,14 @@ class SQLiteStore {
 
   _prepare() {
     // Pre-compile hot-path statements for performance
+    // A prepared statement has one cursor. A snapshot is sent row by row, and in
+    // between a second joiner, a state root or /metrics may read the same table.
+    // On a shared statement that ends with "This statement is busy executing a
+    // query", so these reads prepare a statement of their own each time.
+    const reader = (sql) => ({
+      iterate: (...args) => this.db.prepare(sql).iterate(...args),
+      all: (...args) => this.db.prepare(sql).all(...args),
+    });
     this._stmts = {
       saveTx: this.db.prepare(
         `INSERT OR IGNORE INTO transactions
@@ -3353,7 +3351,7 @@ class SQLiteStore {
         `UPDATE entity_keys SET valid_to_ts=?
          WHERE entity_type=? AND entity_id=? AND valid_to_ts IS NULL`
       ),
-      iterateEntityKeys: this.db.prepare(
+      iterateEntityKeys: reader(
         `SELECT * FROM entity_keys
          ORDER BY entity_type, entity_id, valid_from_ts`
       ),
@@ -3378,7 +3376,7 @@ class SQLiteStore {
       getLatestRound: this.db.prepare("SELECT MAX(round) AS latest FROM certificates"),
       getEarliestCertRound: this.db.prepare("SELECT MIN(round) AS earliest FROM certificates"),
       getCertsFromRound: this.db.prepare("SELECT * FROM certificates WHERE round>=? ORDER BY round ASC, author_node_id ASC"),
-      getCertsByRoundRange: this.db.prepare("SELECT * FROM certificates WHERE round>=? AND round<=? ORDER BY round ASC, author_node_id ASC"),
+      getCertsByRoundRange: reader("SELECT * FROM certificates WHERE round>=? AND round<=? ORDER BY round ASC, author_node_id ASC"),
       countCerts: this.db.prepare("SELECT COUNT(*) AS n FROM certificates"),
       pruneCertsBefore: this.db.prepare("DELETE FROM certificates WHERE round < ?"),
 
@@ -3434,7 +3432,7 @@ class SQLiteStore {
       getCommitteeAtRound: this.db.prepare(
         "SELECT * FROM committee_history WHERE effective_round<=? ORDER BY rotation_number DESC LIMIT 1"
       ),
-      getRotationsFromGenesis: this.db.prepare(
+      getRotationsFromGenesis: reader(
         "SELECT * FROM committee_history ORDER BY rotation_number ASC"
       ),
 
@@ -3471,7 +3469,7 @@ class SQLiteStore {
           WHERE param_key = ? AND effective_from_height <= ?
           ORDER BY effective_from_height DESC LIMIT 1`
       ),
-      iterateProtocolParams: this.db.prepare(
+      iterateProtocolParams: reader(
         "SELECT param_key, value, effective_from_height, update_tx_id FROM protocol_params ORDER BY param_key ASC, effective_from_height ASC"
       ),
 
@@ -3597,7 +3595,7 @@ class SQLiteStore {
         "DELETE FROM rotation_participation WHERE rotation_number = ?"
       ),
       // Streaming iterator for snapshot/state-root (PK-ordered).
-      iterateRotationParticipation: this.db.prepare(
+      iterateRotationParticipation: reader(
         "SELECT node_id, rotation_number, bucket, count FROM rotation_participation ORDER BY rotation_number, node_id, bucket"
       ),
 
@@ -4383,7 +4381,7 @@ class SQLiteStore {
     }));
   }
   *iterateEntityKeys() {
-    for (const r of this._rows("iterateEntityKeys")) yield r;
+    for (const r of this._stmts.iterateEntityKeys.iterate()) yield r;
   }
   clearEntityKeys() { this._stmts.clearEntityKeys.run(); }
 
@@ -4427,7 +4425,7 @@ class SQLiteStore {
   // §69 — bounded iterator over certs in [fromRound, toRound] inclusive.
   // See MemoryStore version for the contract.
   *iterateCertsByRoundRange(fromRound, toRound) {
-    for (const row of this._rows("getCertsByRoundRange", fromRound, toRound)) {
+    for (const row of this._stmts.getCertsByRoundRange.iterate(fromRound, toRound)) {
       yield this._parseCert(row);
     }
   }
@@ -4524,7 +4522,7 @@ class SQLiteStore {
     return row ? this._parseRotation(row) : null;
   }
   *getRotationsFromGenesis() {
-    for (const row of this._rows("getRotationsFromGenesis")) {
+    for (const row of this._stmts.getRotationsFromGenesis.iterate()) {
       yield this._parseRotation(row);
     }
   }
@@ -4807,7 +4805,7 @@ class SQLiteStore {
       yield { table: "nodes", row: raw ? r : _canonNode(r) };
     }
     // GH #60 — entity_keys participates in state_merkle_root.
-    for (const r of this._rows("iterateEntityKeys")) {
+    for (const r of this._stmts.iterateEntityKeys.iterate()) {
       yield { table: "entity_keys", row: _canonEntityKey(r) };
     }
     for (const r of db.prepare("SELECT * FROM prescan_reviews ORDER BY review_id").iterate()) {
@@ -4820,7 +4818,7 @@ class SQLiteStore {
     }
     // #39 — protocol_params (param_key, effective_from_height) order matches
     // the MemoryStore composite sort so both backends emit identical bytes.
-    for (const r of this._rows("iterateProtocolParams")) {
+    for (const r of this._stmts.iterateProtocolParams.iterate()) {
       yield { table: "protocol_params", row: _canonProtocolParam(r) };
     }
     // #75 rotation_participation is INTENTIONALLY excluded — see MemoryStore
@@ -4885,7 +4883,7 @@ class SQLiteStore {
 
   // RP-snapshot iterator — see MemoryStore.iterateRotationParticipationForSnapshot.
   *iterateRotationParticipationForSnapshot() {
-    for (const r of this._rows("iterateRotationParticipation")) {
+    for (const r of this._stmts.iterateRotationParticipation.iterate()) {
       yield _canonRotationParticipation(r);
     }
   }
