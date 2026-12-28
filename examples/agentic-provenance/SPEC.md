@@ -53,8 +53,9 @@ label or a downgrade is refused.
 ## 3. Record types
 
 Times are integer milliseconds since the Unix epoch. `tip://id/...` values are
-TIP-IDs; `tip-agent:<16 hex>` is an illustrative agent identifier
-(SHAKE-256 of the agent's public key), not a TIP URI namespace.
+TIP-IDs; `tip-agent:<64 hex>` is an illustrative agent identifier
+(the full 256-bit SHAKE-256 of the agent's public key bytes, the same value as
+`key_thumbprint` in the agent record), not a TIP URI namespace.
 
 ### delegation (a Mandate)
 

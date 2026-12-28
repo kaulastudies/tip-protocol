@@ -151,9 +151,19 @@ def tip_id(region: str, public_key_hex: str) -> str:
 
 
 def agent_id(public_key_hex: str) -> str:
-    # Illustrative identifier only. A real agent namespace in TIP URIs would
-    # be an RFC decision; this demo does not mint one.
-    return f"tip-agent:{shake256(public_key_hex)[:16]}"
+    """The full 256-bit fingerprint of the agent's key: SHAKE-256 of the public
+    key bytes, the same value as `key_thumbprint` in the agent record. A shorter
+    ID would let two keys share one name. The `tip-agent:` prefix is
+    illustrative; the `tip://agent/` namespace is TIP's decision."""
+    return f"tip-agent:{shake256(bytes.fromhex(public_key_hex))}"
+
+
+def _names_key(value: Any, public_key_hex: Any) -> bool:
+    """True if `value` is the agent ID of this key. False for a key that is not hex."""
+    try:
+        return value == agent_id(public_key_hex)
+    except (TypeError, ValueError):
+        return False
 
 
 def key_fingerprint(public_key_hex: str) -> str:
@@ -393,7 +403,7 @@ class IdentityDirectory:
         if issuer.startswith("tip://id/"):
             if self.key_valid_at(issuer, key, at_ms) is not True:
                 return None
-        elif issuer == agent_id(key):
+        elif _names_key(issuer, key):
             if self.agent_record_at(key, at_ms) is None and key not in self._delegated_keys(mandates, at_ms):
                 return None
         else:
@@ -642,7 +652,7 @@ class IdentityDirectory:
                                      body["registered_at"]) is not True
                 or not _verify_record(record, "principal_key")
                 or not isinstance(body.get("agent_key"), str)
-                or body.get("agent") != agent_id(body["agent_key"])
+                or not _names_key(body.get("agent"), body["agent_key"])
                 or not _valid_runtime_hashes({k: body.get(k) for k in RUNTIME_HASH_FIELDS})
                 or not _amount(body.get("registered_at"))):
             raise ValueError("invalid or unauthorized Agent Record")
@@ -1133,7 +1143,7 @@ def check_authority(
         d = rec["body"]
         if d.get("schema") != SCHEMA or d.get("type") != "delegation" or not _well_formed_delegation(d):
             return Authority(INVALID, f"record {did[:12]} is not a well-formed delegation")
-        if d["subject"] != agent_id(d["subject_key"]):
+        if not _names_key(d["subject"], d["subject_key"]):
             return Authority(INVALID, f"delegation {did[:12]} subject id does not match its key")
         if i == 0:
             if d.get("parent") is not None:
@@ -2083,7 +2093,7 @@ class SiteGateway:
 
         if not _verify_record(request, "agent_key") or body.get("type") != "action":
             return decide("rejected", "request signature invalid")
-        if body.get("agent") != agent_id(body.get("agent_key", "")):
+        if not _names_key(body.get("agent"), body.get("agent_key")):
             return decide("rejected", "agent id does not match the signing key")
         issued_at = body.get("issued_at")
         if not isinstance(issued_at, int) or isinstance(issued_at, bool) or not all(
@@ -2543,7 +2553,7 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
     if record_id(request) != rb.get("request"):
         return Verdict(INVALID, ["receipt refers to a different request"])
     qb = request["body"]
-    if not _verify_record(request, "agent_key") or qb.get("agent") != agent_id(qb.get("agent_key", "")):
+    if not _verify_record(request, "agent_key") or not _names_key(qb.get("agent"), qb.get("agent_key")):
         return Verdict(INVALID, ["agent's request signature invalid"])
     for f in ("agent", "chain", "action"):
         if rb.get(f) != qb.get(f):
@@ -2886,7 +2896,7 @@ def _valid_claim(claim: Any) -> bool:
         return False
     body = claim["body"]
     return (body.get("schema") == SCHEMA and body.get("type") == "claim"
-            and body.get("agent") == agent_id(body["agent_key"])
+            and _names_key(body.get("agent"), body["agent_key"])
             and isinstance(body.get("request"), str) and isinstance(body.get("site"), str))
 
 

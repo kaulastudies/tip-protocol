@@ -49,8 +49,8 @@ attacks and mistakes. Typical output (ids differ on every run):
 
 ```
 Independent check: VALID
-  Which agent acted?       tip-agent:b807103363436ee5
-  On whose authority?      tip://id/IN-e7ee3f3195ef6f4a via tip://id/IN-e7ee3f3195ef6f4a -> tip-agent:cca2ac49bd54beff
+  Which agent acted?       tip-agent:91f57c387a99e3b93eadeb19402638cae1d818a9564612cffd6c0a0226b4243e
+  On whose authority?      tip://id/IN-319927fc9b5e63a5 via tip://id/IN-319927fc9b5e63a5 -> tip-agent:afbc82585ef538ea08cdb0927cc91ae91a87c55c441b40cbee738fb36448cea9
   What did it do?          edit https://site.example/docs/pricing/plan.txt committed
 
 Attacks and mistakes (each refusal is itself a signed, logged receipt):
