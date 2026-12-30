@@ -151,15 +151,18 @@ def tip_id(region: str, public_key_hex: str) -> str:
 
 
 def agent_id(public_key_hex: str) -> str:
-    """The full 256-bit fingerprint of the agent's key: SHAKE-256 of the public
-    key bytes, the same value as `key_thumbprint` in the agent record. A shorter
-    ID would let two keys share one name. The `tip-agent:` prefix is
-    illustrative; the `tip://agent/` namespace is TIP's decision."""
+    """The ID an agent gets from its first key: the full 256-bit SHAKE-256 of
+    the public key bytes, the same value as that key's `key_thumbprint`. A
+    shorter ID would let two keys share one name. The ID stays when the agent
+    changes its key, as a TIP-ID does (see `IdentityDirectory.register_agent`).
+    The `tip-agent:` prefix is illustrative; the `tip://agent/` namespace is
+    TIP's decision."""
     return f"tip-agent:{shake256(bytes.fromhex(public_key_hex))}"
 
 
 def _names_key(value: Any, public_key_hex: Any) -> bool:
-    """True if `value` is the agent ID of this key. False for a key that is not hex."""
+    """True if `value` is the ID made from this key. False for a key that is not
+    hex. It knows nothing of key changes: `IdentityDirectory.names_agent` does."""
     try:
         return value == agent_id(public_key_hex)
     except (TypeError, ValueError):
@@ -340,7 +343,10 @@ class IdentityDirectory:
         # Every TIP-ID's keys, oldest first, each with the period it was in
         # effect: {"key", "from", "until"} (until None while current).
         self._key_history: dict[str, list[dict]] = {}
+        # Every agent's records, oldest first, by agent ID; and which agent a
+        # key belongs to. A key belongs to one agent for good.
         self._agent_records: dict[str, list[dict]] = {}
+        self._agent_of_key: dict[str, str] = {}
         self._revocations: dict[str, tuple[dict, int]] = {}
         self._revocation_counts: dict[str, int] = {}
         self._roles: dict[str, str] = {}
@@ -403,7 +409,7 @@ class IdentityDirectory:
         if issuer.startswith("tip://id/"):
             if self.key_valid_at(issuer, key, at_ms) is not True:
                 return None
-        elif _names_key(issuer, key):
+        elif self.names_agent(issuer, key, at_ms):
             if self.agent_record_at(key, at_ms) is None and key not in self._delegated_keys(mandates, at_ms):
                 return None
         else:
@@ -644,20 +650,30 @@ class IdentityDirectory:
         This is an in-memory stand-in for enrolment, not remote attestation or
         a new TIP transaction. Keep history so later registration does not
         rewrite verification of earlier actions.
+
+        The first record gives the agent its ID, made from the key it names. A
+        later record under the same ID may name a new key: that is a key
+        change. It names the key it replaces (`previous_key`), and the new key
+        signs the record too (`agent_key_sig`), so nobody can claim a key that
+        is not theirs. From `registered_at` only the new key acts for the
+        agent, and Mandates to the old key end. A key belongs to one agent for
+        good, and a replaced key does not come back.
         """
         body = record.get("body", {})
+        agent, key = body.get("agent"), body.get("agent_key")
         if (body.get("schema") != SCHEMA or body.get("type") != "agent_record"
                 or not _amount(body.get("registered_at"))
                 or self.key_valid_at(body.get("principal"), body.get("principal_key"),
                                      body["registered_at"]) is not True
                 or not _verify_record(record, "principal_key")
-                or not isinstance(body.get("agent_key"), str)
-                or not _names_key(body.get("agent"), body["agent_key"])
-                or not _valid_runtime_hashes({k: body.get(k) for k in RUNTIME_HASH_FIELDS})
-                or not _amount(body.get("registered_at"))):
+                or not isinstance(agent, str) or not isinstance(key, str)
+                or not _valid_runtime_hashes({k: body.get(k) for k in RUNTIME_HASH_FIELDS})):
             raise ValueError("invalid or unauthorized Agent Record")
-        history = self._agent_records.get(body["agent_key"], [])
+        history = self._agent_records.get(agent, [])
         rid = record_id(record)
+        owner = self._agent_of_key.get(key)
+        if owner not in (None, agent):
+            raise ValueError("this key belongs to another agent")
         if history:
             previous = history[-1]["body"]
             if previous["principal"] != body["principal"]:
@@ -666,14 +682,51 @@ class IdentityDirectory:
                 return rid
             if body["registered_at"] <= previous["registered_at"]:
                 raise ValueError("Agent Record registration must move forward in time")
-        self._agent_records.setdefault(body["agent_key"], []).append(copy.deepcopy(record))
+            if key != previous["agent_key"]:
+                if owner is not None:
+                    raise ValueError("a replaced key does not come back")
+                if body.get("previous_key") != previous["agent_key"]:
+                    raise ValueError("a key change names the key it replaces")
+                if not verify_body(body, record.get("agent_key_sig"), key):
+                    raise ValueError("a key change is signed by the new key too")
+            elif "previous_key" in body:
+                raise ValueError("this record does not change the key")
+        elif not _names_key(agent, key) or "previous_key" in body:
+            raise ValueError("invalid or unauthorized Agent Record")
+        self._agent_records.setdefault(agent, []).append(copy.deepcopy(record))
+        self._agent_of_key[key] = agent
         return rid
 
     def agent_record_at(self, key: str, at_ms: int) -> dict | None:
-        for record in reversed(self._agent_records.get(key, [])):
+        """The record in effect at `at_ms` for the agent this key belongs to.
+        After a key change it names the new key, also when asked with the old one."""
+        for record in reversed(self._agent_records.get(self._agent_of_key.get(key), [])):
             if record["body"]["registered_at"] <= at_ms:
                 return copy.deepcopy(record)
         return None
+
+    def names_agent(self, agent: Any, key: Any, at_ms: int) -> bool:
+        """Does this key act for the agent with this ID at `at_ms`? For an
+        agent with a record in effect, only the key that record names. For any
+        other agent, the key its ID is made from."""
+        if not isinstance(agent, str) or not isinstance(key, str):
+            return False
+        record = self.agent_record_at(key, at_ms)
+        if record is not None:
+            return record["body"]["agent"] == agent and record["body"]["agent_key"] == key
+        return _names_key(agent, key)
+
+    def agent_key_history(self, agent: str) -> list[dict]:
+        """An agent's keys, oldest first, each with the period it was in effect:
+        {"key", "from", "until"}, `until` None while current."""
+        periods: list[dict] = []
+        for record in self._agent_records.get(agent, []):
+            key, start = record["body"]["agent_key"], record["body"]["registered_at"]
+            if not periods or periods[-1]["key"] != key:
+                if periods:
+                    periods[-1]["until"] = start
+                periods.append({"key": key, "from": start, "until": None})
+        return periods
 
     def key_for(self, tip_identity: str) -> str | None:
         return self._keys.get(tip_identity)
@@ -794,15 +847,30 @@ def _valid_runtime_hashes(hashes) -> bool:
 
 
 def issue_agent_record(principal: Signer, principal_identity: str, agent_key: str,
-                       code_hash: str, model_hash: str, prompt_hash: str, registered_at: int) -> dict:
-    """Principal-signed registration of declared code/model/prompt commitments."""
+                       code_hash: str, model_hash: str, prompt_hash: str, registered_at: int,
+                       agent: str | None = None) -> dict:
+    """Principal-signed registration of declared code/model/prompt commitments.
+    `agent` is the agent's ID; omit it while the agent has its first key."""
     hashes = dict(zip(RUNTIME_HASH_FIELDS, (code_hash, model_hash, prompt_hash)))
     if not _valid_runtime_hashes(hashes):
         raise ValueError("Agent Record requires three full SHAKE-256 digests")
     return principal.sign_body({"schema": SCHEMA, "type": "agent_record",
         "principal": principal_identity, "principal_key": principal.public_key_hex,
-        "agent": agent_id(agent_key), "agent_key": agent_key,
+        "agent": agent or agent_id(agent_key), "agent_key": agent_key,
         **hashes, "registered_at": registered_at})
+
+
+def change_agent_key(principal: Signer, principal_identity: str, current: dict, new_key: Signer,
+                     changed_at: int) -> dict:
+    """The next Agent Record of the agent in `current` (its record in effect):
+    the same ID and the same commitments, with a new key from `changed_at`. The
+    principal signs it, and so does the new key. The old key is not asked: it
+    may be lost or stolen, which is a reason to change it."""
+    kept = {k: v for k, v in current["body"].items() if k not in ("sig_alg", "hash_alg")}
+    body = {**kept, "principal": principal_identity, "principal_key": principal.public_key_hex,
+            "previous_key": current["body"]["agent_key"], "agent_key": new_key.public_key_hex,
+            "registered_at": changed_at}
+    return {**principal.sign_body(body), "agent_key_sig": new_key.sign_body(body)["sig"]}
 
 
 def check_agent_record(body: dict, directory: IdentityDirectory, principal: str, at_ms: int) -> Authority:
@@ -812,6 +880,8 @@ def check_agent_record(body: dict, directory: IdentityDirectory, principal: str,
             return Authority(INDETERMINATE, "Agent Record is not registered")
         return Authority(VALID)  # backwards-compatible, unenrolled example agents
     registration = enrolled["body"]
+    if registration["agent_key"] != body["agent_key"]:
+        return Authority(INVALID, "the agent has changed its key")
     if (registration["principal"] != principal
             or directory.key_valid_at(principal, registration["principal_key"], at_ms) is not True
             or not _verify_record(enrolled, "principal_key")):
@@ -838,6 +908,7 @@ def issue_delegation(
     approval_required: list[str] | None = None,
     purpose: str | None = None,
     profile_fields: dict | None = None,
+    subject: str | None = None,
 ) -> dict:
     """Sign a Mandate authorizing an agent key (wire type remains delegation).
 
@@ -848,13 +919,14 @@ def issue_delegation(
     human approval; sub-Mandates may add actions to it, never remove them.
     `purpose` states what the permission is for; every request under it must
     name the same purpose, and sub-Mandates cannot change it.
+    `subject` is the agent's ID; omit it while the agent has its first key.
     """
     return issuer.sign_body({
         "schema": SCHEMA,
         "type": "delegation",
         "issuer": issuer_identity,
         "issuer_key": issuer.public_key_hex,
-        "subject": agent_id(subject_key_hex),
+        "subject": subject or agent_id(subject_key_hex),
         "subject_key": subject_key_hex,
         "scope": scope,
         "not_before": not_before,
@@ -976,6 +1048,7 @@ def make_request(
     reissue_of: str | None = None,
     run_ref: dict | None = None,
     idempotency_key: str | None = None,
+    agent_identity: str | None = None,
 ) -> dict:
     """Sign an Action Request committing to the exact intended action.
 
@@ -984,11 +1057,12 @@ def make_request(
     of content the agent read (see `ingredient`), like C2PA ingredients;
     `digital_source_type` and `origin_code` declare how the output was made.
     These are separate from `inputs`, which name upstream Receipts.
+    `agent_identity` is the agent's ID; omit it while the agent has its first key.
     """
     return agent.sign_body({
         "schema": SCHEMA,
         "type": "action",
-        "agent": agent_id(agent.public_key_hex),
+        "agent": agent_identity or agent_id(agent.public_key_hex),
         "agent_key": agent.public_key_hex,
         **({"audience": audience} if audience is not None else {}),
         **({"purpose": purpose} if purpose is not None else {}),
@@ -1143,7 +1217,7 @@ def check_authority(
         d = rec["body"]
         if d.get("schema") != SCHEMA or d.get("type") != "delegation" or not _well_formed_delegation(d):
             return Authority(INVALID, f"record {did[:12]} is not a well-formed delegation")
-        if not _names_key(d["subject"], d["subject_key"]):
+        if not directory.names_agent(d["subject"], d["subject_key"], at_ms):
             return Authority(INVALID, f"delegation {did[:12]} subject id does not match its key")
         if i == 0:
             if d.get("parent") is not None:
@@ -2093,7 +2167,7 @@ class SiteGateway:
 
         if not _verify_record(request, "agent_key") or body.get("type") != "action":
             return decide("rejected", "request signature invalid")
-        if not _names_key(body.get("agent"), body.get("agent_key")):
+        if not self.directory.names_agent(body.get("agent"), body.get("agent_key"), now):
             return decide("rejected", "agent id does not match the signing key")
         issued_at = body.get("issued_at")
         if not isinstance(issued_at, int) or isinstance(issued_at, bool) or not all(
@@ -2553,7 +2627,8 @@ def _verify_single_evidence(bundle: dict, directory: IdentityDirectory, content:
     if record_id(request) != rb.get("request"):
         return Verdict(INVALID, ["receipt refers to a different request"])
     qb = request["body"]
-    if not _verify_record(request, "agent_key") or not _names_key(qb.get("agent"), qb.get("agent_key")):
+    if (not _verify_record(request, "agent_key")
+            or not directory.names_agent(qb.get("agent"), qb.get("agent_key"), rb["decided_at"])):
         return Verdict(INVALID, ["agent's request signature invalid"])
     for f in ("agent", "chain", "action"):
         if rb.get(f) != qb.get(f):
@@ -2856,7 +2931,8 @@ def issue_claim(agent: Signer, request: dict, site: str, decision: str, before_h
     """The agent's own signed statement of what it did: which request it sent
     to which site and the outcome it says it got. Kept in the agent's log."""
     body = request["body"]
-    return agent.sign_body({"schema": SCHEMA, "type": "claim", "agent": agent_id(agent.public_key_hex),
+    return agent.sign_body({"schema": SCHEMA, "type": "claim",
+        "agent": body["agent"] if body.get("agent_key") == agent.public_key_hex else agent_id(agent.public_key_hex),
         "agent_key": agent.public_key_hex, "request": record_id(request), "site": site,
         "action": body.get("action"), "decision": decision, "before_hash": before_hash,
         "after_hash": after_hash, "claimed_at": claimed_at})
@@ -2891,12 +2967,14 @@ class Reconciliation:
         return not (self.missing or self.unclaimed or self.altered or self.invalid)
 
 
-def _valid_claim(claim: Any) -> bool:
+def _valid_claim(claim: Any, directory: IdentityDirectory | None = None) -> bool:
     if not _verify_record(claim, "agent_key"):
         return False
     body = claim["body"]
-    return (body.get("schema") == SCHEMA and body.get("type") == "claim"
-            and _names_key(body.get("agent"), body["agent_key"])
+    named = (_names_key(body.get("agent"), body["agent_key"]) if directory is None else
+             _amount(body.get("claimed_at"))
+             and directory.names_agent(body.get("agent"), body["agent_key"], body["claimed_at"]))
+    return (body.get("schema") == SCHEMA and body.get("type") == "claim" and named
             and isinstance(body.get("request"), str) and isinstance(body.get("site"), str))
 
 
@@ -2909,12 +2987,13 @@ def reconcile(agent_claims: Iterable[dict], receipts: Iterable[dict], agent: str
     take part. A request can have several Receipts (a replayed copy gets its
     own refusal), so each claim takes the first Receipt that agrees with it,
     and any Receipt left over is unclaimed. With `directory`, each Receipt
-    must also be signed by its site's published key at its own time.
+    must also be signed by its site's published key at its own time, and an
+    agent that has changed its key is recognized by its ID.
     """
     result = Reconciliation()
     claims = []
     for claim in agent_claims:
-        if _valid_claim(claim):
+        if _valid_claim(claim, directory):
             claims.append(claim)
         else:
             result.invalid.append({"kind": "claim", "record": claim, "reason": "claim signature or form invalid"})

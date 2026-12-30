@@ -34,6 +34,7 @@ SEEDS = {
     "principal": bytes(range(32)),
     "agent": bytes(range(32, 64)),
     "site": bytes(range(64, 96)),
+    "agent_new": bytes(range(96, 128)),
 }
 
 # Canonical-form cases where JSON writers in different languages are known to
@@ -85,6 +86,11 @@ def build() -> dict:
     stop = ta.issue_stop_all(principal, principal_id, now[0])
     revocation = ta.issue_revocation(principal, principal_id, ta.record_id(mandate), now[0] + 2000)
 
+    # The agent's ID comes from its first key and stays when the key changes.
+    first = ta.issue_agent_record(principal, principal_id, agent.public_key_hex,
+                                  *(ta.shake256(x) for x in ("code", "model", "prompt")), T0 - HOUR)
+    changed = ta.change_agent_key(principal, principal_id, first, signers["agent_new"], now[0] + 3000)
+
     def entry(name: str, record: dict, key_field: str) -> dict:
         canonical = ta.canonical_json(record["body"])
         return {"name": name, "type": record["body"]["type"], "key_field": key_field,
@@ -100,6 +106,8 @@ def build() -> dict:
         entry("Checkpoint after the refused receipt", refused["checkpoint"], "site_key"),
         entry("Stop All", stop, "issuer_key"),
         entry("Mandate revocation", revocation, "issuer_key"),
+        entry("Agent Record, first key", first, "principal_key"),
+        entry("Agent Record after a key change, same ID", changed, "principal_key"),
     ]
 
     merkle = [
@@ -122,6 +130,9 @@ def build() -> dict:
         {"name": "signature from a different key",
          "key_field": "agent_key",
          "record": {"body": request["body"], "sig": receipt["sig"]}},
+        {"name": "key change signed by the old key instead of the new one",
+         "key_field": "agent_key",
+         "record": {"body": changed["body"], "sig": agent.sign_body(changed["body"])["sig"]}},
     ]
 
     return {
@@ -134,6 +145,8 @@ def build() -> dict:
         "public_keys": {k: s.public_key_hex for k, s in signers.items()},
         "canonical_cases": [{**c, "canonical": ta.canonical_json(c["value"])} for c in CANONICAL_CASES],
         "records": records,
+        "agent_id": {"agent": first["body"]["agent"], "first_key": agent.public_key_hex,
+                     "records": [ta.record_id(first), ta.record_id(changed)]},
         "merkle": merkle,
         "negative": negative,
     }

@@ -54,8 +54,9 @@ label or a downgrade is refused.
 
 Times are integer milliseconds since the Unix epoch. `tip://id/...` values are
 TIP-IDs; `tip-agent:<64 hex>` is an illustrative agent identifier
-(the full 256-bit SHAKE-256 of the agent's public key bytes, the same value as
-`key_thumbprint` in the agent record), not a TIP URI namespace.
+(the full 256-bit SHAKE-256 of the bytes of the agent's first public key, the same
+value as that key's `key_thumbprint`), not a TIP URI namespace. The ID stays when
+the agent changes its key, as a TIP-ID does; `agent_key` names the key in use.
 
 ### delegation (a Mandate)
 
@@ -134,15 +135,45 @@ signed resume lifts it. Neither can be back-dated.
 Signed by the principal: `issuer`, `issuer_key`, `target` (the record id of a
 Mandate) and `revoked_at`.
 
+### agent_record
+
+Signed by the principal (`principal_key`). Registers an agent and what it runs.
+
+| Field | Meaning |
+|---|---|
+| `principal`, `principal_key` | the TIP-ID that answers for the agent, and its key |
+| `agent` | the agent's ID, made from its first key; the same in every later record |
+| `agent_key` | the agent's key from `registered_at` on |
+| `previous_key` | only in a key change: the key that ends |
+| `code_hash`, `model_hash`, `prompt_hash` | SHAKE-256 of what the principal says the agent runs |
+| `registered_at` | time; later than the agent's record before it |
+
+A record with a new `agent_key` under the same `agent` is a key change. Besides
+the principal's `sig` it carries `agent_key_sig`, the new key's signature over
+the same body, so nobody can claim a key that is not theirs. The old key does
+not sign: it may be lost or stolen.
+
+A verifier takes the key in effect at the time of the act:
+
+- before `registered_at` only the old key acts for the agent, from then on only the new one;
+- what the old key signed before the change keeps verifying;
+- a Mandate names a key, so Mandates to the old key end and the principal issues new ones;
+- a key belongs to one agent for good: the new key gets no ID of its own, and a replaced key does not come back.
+
+An agent without a registered record has only its first key. Interim agent records
+(`tip-interim-agent/1`, Section 23.2, item 8) are not changed: they are made for
+one key and have no rotation.
+
 ## 4. What the vectors contain
 
 | Section | What it fixes |
 |---|---|
-| `public_keys` | three test keys made from fixed seeds (never real keys) |
+| `public_keys` | four test keys made from fixed seeds (never real keys) |
 | `canonical_cases` | five inputs where JSON writers differ: key order by UTF-16, escapes, non-ASCII text, safe-integer edges, nesting |
 | `records` | one record of each type with its canonical JSON, digest and record id |
+| `agent_id` | an agent's ID, its first key, and its records before and after a key change |
 | `merkle` | receipt inclusion proofs against their checkpoints, including a refused receipt |
-| `negative` | records that must fail: one changed character, a swapped algorithm label, a signature from another key |
+| `negative` | records that must fail: one changed character, a swapped algorithm label, a signature from another key, a key change not signed by the new key |
 
 ML-DSA-65 signing is hedged, so regenerating the file gives new signatures
 and nonces. The committed file is the reference. Regenerate it only when a
