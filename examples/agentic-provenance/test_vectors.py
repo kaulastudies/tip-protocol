@@ -17,7 +17,7 @@ VECTORS = json.loads((HERE / "vectors" / "agent-records-v1.json").read_text(enco
 
 def test_the_file_covers_every_record_type():
     types = {r["type"] for r in VECTORS["records"]}
-    assert types == {"delegation", "action", "receipt", "checkpoint", "stop_all", "revocation"}
+    assert types == {"delegation", "action", "receipt", "checkpoint", "stop_all", "revocation", "agent_record"}
     assert VECTORS["sig_alg"] == "ML-DSA-65" and VECTORS["hash_alg"] == "SHAKE-256"
 
 
@@ -34,6 +34,15 @@ def test_signed_bytes_digest_id_and_signature(entry):
     assert ta.record_id(entry["record"]) == entry["record_id"] == entry["digest"]
     assert body["sig_alg"] == "ML-DSA-65" and body["hash_alg"] == "SHAKE-256"
     assert ta._verify_record(entry["record"], entry["key_field"])
+
+
+def test_the_agent_id_comes_from_the_first_key_and_stays():
+    first, changed = (next(r["record"] for r in VECTORS["records"] if r["record_id"] == i)
+                      for i in VECTORS["agent_id"]["records"])
+    agent = VECTORS["agent_id"]["agent"]
+    assert agent == ta.agent_id(VECTORS["agent_id"]["first_key"]) == first["body"]["agent"] == changed["body"]["agent"]
+    assert first["body"]["agent_key"] == changed["body"]["previous_key"] == VECTORS["agent_id"]["first_key"]
+    assert ta.verify_body(changed["body"], changed["agent_key_sig"], changed["body"]["agent_key"])
 
 
 @pytest.mark.parametrize("entry", VECTORS["merkle"], ids=lambda e: e["name"])
