@@ -116,7 +116,8 @@ prove declared dependencies, not that a model actually used the supplied input.
 An Agent Record is signed by the principal and accepted into the local trusted
 directory. Once enrolled, that key cannot bypass the check by omitting metadata.
 Re-registration moves forward in time, with prior versions retained for
-historical verification. Unenrolled agents retain the previous example behavior
+historical verification. A record can also change the agent's key: the ID stays,
+the new key signs too, and Mandates to the old key end. Unenrolled agents retain the previous example behavior
 for compatibility. Runtime hashes are declarations, not remote measurements;
 a compromised agent can lie about its current code. There is no hardware or
 process attestation, external enrolment service, or deployed TIP anchoring.

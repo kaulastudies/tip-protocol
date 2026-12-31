@@ -49,8 +49,8 @@ attacks and mistakes. Typical output (ids differ on every run):
 
 ```
 Independent check: VALID
-  Which agent acted?       tip-agent:b807103363436ee5
-  On whose authority?      tip://id/IN-e7ee3f3195ef6f4a via tip://id/IN-e7ee3f3195ef6f4a -> tip-agent:cca2ac49bd54beff
+  Which agent acted?       tip-agent:91f57c387a99e3b93eadeb19402638cae1d818a9564612cffd6c0a0226b4243e
+  On whose authority?      tip://id/IN-319927fc9b5e63a5 via tip://id/IN-319927fc9b5e63a5 -> tip-agent:afbc82585ef538ea08cdb0927cc91ae91a87c55c441b40cbee738fb36448cea9
   What did it do?          edit https://site.example/docs/pricing/plan.txt committed
 
 Attacks and mistakes (each refusal is itself a signed, logged receipt):
@@ -538,6 +538,7 @@ and can require an audience on every request (`require_audience=True`).
 - Requests without a valid signature still receive a signed refusal and a log entry, so a flood of junk requests grows the log. A deployment should rate-limit before the gateway. Replay keys are pruned after twice the clock-skew window.
 - `audience` is optional unless the site sets `require_audience=True`; without it, a request could be replayed at another site within the skew window.
 - A stolen agent key works until it is revoked, stopped or the delegation expires. Short validity windows, stop notices and live status limit the damage.
+- An agent's ID comes from its first key and stays when the key changes (`change_agent_key`, `test_agent_id.py`). The time of a change comes from the local registry as given; on TIP it would come from the ledger.
 - Outside the interim profile, `tip-agent:` identifiers are illustrative; under it, agents are named by interim agent records registered on TIP. Ledger agent identifiers (`tip://agent/`) wait for TIP's agent transactions.
 - The money and messaging verbs have no endpoint here, and tests use a software WebAuthn authenticator and an in-process live responder.
 - Timing printed by `demo.py` is one machine, one thread, and re-signs the checkpoint on every receipt. It is indicative only.
