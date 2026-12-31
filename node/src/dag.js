@@ -40,6 +40,7 @@ const { noteText, markStatement } = require("./lib/db-text");
 const { TX_TYPES, PRESCAN_REVIEW_STATES, PENDING_OWNER_HEAD_TTL_MS, UPLOAD_SESSION_STATE, TEXT_LSH, DOCUMENT_MATCH } = require("../../shared/constants");
 const { SCORE, CONTENT_GRACE, REVIEWER, CONSENSUS } = require("../../shared/protocol-constants");
 const { subjectTipId, subjectTipIds } = require("./tx-attribution");
+const { CERT_PAGE_ROUNDS } = require("./consensus/cert-window");
 const { quantizeProbability } = require("../../shared/prescan-probability");
 const { log } = require("./logger");
 
@@ -874,6 +875,15 @@ class OrgMemberMap extends SmtMap {
   }
 }
 
+// A round dropped while the peer was reading is an error, never a silent gap.
+async function* _streamCertPages(store, fromRound, toRound) {
+  const first = Math.max(fromRound, store.getEarliestCertRound());
+  for (let r = first; r <= toRound; r += CERT_PAGE_ROUNDS) {
+    if (store.getEarliestCertRound() > r) throw new Error(`certificates of round ${r} are no longer stored`);
+    yield* [...store.iterateCertsByRoundRange(r, Math.min(toRound, r + CERT_PAGE_ROUNDS - 1))];
+  }
+}
+
 class MemoryStore {
   constructor() {
     this._smt = createSMT();   // #88 , must exist before any canonical map
@@ -1662,15 +1672,22 @@ class MemoryStore {
         : cmpBin(a.author_node_id, b.author_node_id));
     for (const c of sorted) yield c;
   }
+  // The same certificates in the same order, a few rounds at a time, for a peer on a slow
+  // link: nothing stays in memory, and no cursor stays open, while it reads.
+  async *streamCertificates(fromRound, toRound) { yield* _streamCertPages(this, fromRound, toRound); }
+  getEarliestStoredCertRound() { return this.getEarliestCertRound(); }
   certificateCount() { return this._certs.size; }
   transactionCount() { return this._txs.size; }
   // Cert GC (§2): drop every cert with round < cutoffRound. Returns number
   // of rows deleted. Callers must ensure the cutoff leaves enough history
   // for still-active consensus (parent refs, waiter, fast-forward).
-  pruneCertificatesBefore(cutoffRound) {
+  // `storedCutoff` is lower while a joiner still needs older rounds; a store
+  // with one copy keeps them, KnexAdapter keeps them in its database only.
+  pruneCertificatesBefore(cutoffRound, storedCutoff = cutoffRound) {
+    const below = Math.min(cutoffRound, storedCutoff);
     let n = 0;
     for (const [hash, cert] of this._certs) {
-      if (cert.round < cutoffRound) {
+      if (cert.round < below) {
         this._certs.delete(hash);
         n++;
       }
@@ -1717,6 +1734,13 @@ class MemoryStore {
       if (!latest || c.round > latest.round) latest = c;
     }
     return latest;
+  }
+  getCommitAtOrBefore(round) {
+    let last = null;
+    for (const c of this._commits.values()) {
+      if (c.round <= round && (!last || c.round > last.round)) last = c;
+    }
+    return last;
   }
   getCommitsFromRound(fromRound) {
     return [...this._commits.values()]
@@ -3079,6 +3103,14 @@ class SQLiteStore {
 
   _prepare() {
     // Pre-compile hot-path statements for performance
+    // A prepared statement has one cursor. A snapshot is sent row by row, and in
+    // between a second joiner, a state root or /metrics may read the same table.
+    // On a shared statement that ends with "This statement is busy executing a
+    // query", so these reads prepare a statement of their own each time.
+    const reader = (sql) => ({
+      iterate: (...args) => this.db.prepare(sql).iterate(...args),
+      all: (...args) => this.db.prepare(sql).all(...args),
+    });
     this._stmts = {
       saveTx: this.db.prepare(
         `INSERT OR IGNORE INTO transactions
@@ -3354,7 +3386,7 @@ class SQLiteStore {
         `UPDATE entity_keys SET valid_to_ts=?
          WHERE entity_type=? AND entity_id=? AND valid_to_ts IS NULL`
       ),
-      iterateEntityKeys: this.db.prepare(
+      iterateEntityKeys: reader(
         `SELECT * FROM entity_keys
          ORDER BY entity_type, entity_id, valid_from_ts`
       ),
@@ -3379,7 +3411,7 @@ class SQLiteStore {
       getLatestRound: this.db.prepare("SELECT MAX(round) AS latest FROM certificates"),
       getEarliestCertRound: this.db.prepare("SELECT MIN(round) AS earliest FROM certificates"),
       getCertsFromRound: this.db.prepare("SELECT * FROM certificates WHERE round>=? ORDER BY round ASC, author_node_id ASC"),
-      getCertsByRoundRange: this.db.prepare("SELECT * FROM certificates WHERE round>=? AND round<=? ORDER BY round ASC, author_node_id ASC"),
+      getCertsByRoundRange: reader("SELECT * FROM certificates WHERE round>=? AND round<=? ORDER BY round ASC, author_node_id ASC"),
       countCerts: this.db.prepare("SELECT COUNT(*) AS n FROM certificates"),
       pruneCertsBefore: this.db.prepare("DELETE FROM certificates WHERE round < ?"),
 
@@ -3396,6 +3428,9 @@ class SQLiteStore {
          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
       ),
       getCommit: this.db.prepare("SELECT * FROM commits WHERE round=?"),
+      getCommitAtOrBefore: this.db.prepare(
+        "SELECT * FROM commits WHERE round<=? ORDER BY round DESC LIMIT 1"
+      ),
       getCommitsFromRound: this.db.prepare(
         "SELECT * FROM commits WHERE round>=? ORDER BY round ASC"
       ),
@@ -3435,7 +3470,7 @@ class SQLiteStore {
       getCommitteeAtRound: this.db.prepare(
         "SELECT * FROM committee_history WHERE effective_round<=? ORDER BY rotation_number DESC LIMIT 1"
       ),
-      getRotationsFromGenesis: this.db.prepare(
+      getRotationsFromGenesis: reader(
         "SELECT * FROM committee_history ORDER BY rotation_number ASC"
       ),
 
@@ -3472,7 +3507,7 @@ class SQLiteStore {
           WHERE param_key = ? AND effective_from_height <= ?
           ORDER BY effective_from_height DESC LIMIT 1`
       ),
-      iterateProtocolParams: this.db.prepare(
+      iterateProtocolParams: reader(
         "SELECT param_key, value, effective_from_height, update_tx_id FROM protocol_params ORDER BY param_key ASC, effective_from_height ASC"
       ),
 
@@ -3598,7 +3633,7 @@ class SQLiteStore {
         "DELETE FROM rotation_participation WHERE rotation_number = ?"
       ),
       // Streaming iterator for snapshot/state-root (PK-ordered).
-      iterateRotationParticipation: this.db.prepare(
+      iterateRotationParticipation: reader(
         "SELECT node_id, rotation_number, bucket, count FROM rotation_participation ORDER BY rotation_number, node_id, bucket"
       ),
 
@@ -4432,6 +4467,8 @@ class SQLiteStore {
       yield this._parseCert(row);
     }
   }
+  async *streamCertificates(fromRound, toRound) { yield* _streamCertPages(this, fromRound, toRound); }
+  getEarliestStoredCertRound() { return this.getEarliestCertRound(); }
   certificateCount() {
     return this._stmts.countCerts.get().n;
   }
@@ -4442,8 +4479,8 @@ class SQLiteStore {
   // deleted. SQLite DELETE also removes the INSERT OR IGNORE dedup key so
   // the same cert hash would be accepted again if it re-arrived — by
   // design, since GC only targets rounds consensus has moved past.
-  pruneCertificatesBefore(cutoffRound) {
-    return this._stmts.pruneCertsBefore.run(cutoffRound).changes;
+  pruneCertificatesBefore(cutoffRound, storedCutoff = cutoffRound) {
+    return this._stmts.pruneCertsBefore.run(Math.min(cutoffRound, storedCutoff)).changes;
   }
   _parseCert(row) {
     if (!row) return null;
@@ -4480,6 +4517,10 @@ class SQLiteStore {
   clearCommits() { this.db.prepare("DELETE FROM commits").run(); }
   getCommit(round) {
     const row = this._stmts.getCommit.get(round);
+    return row ? this._parseCommit(row) : null;
+  }
+  getCommitAtOrBefore(round) {
+    const row = this._stmts.getCommitAtOrBefore.get(round);
     return row ? this._parseCommit(row) : null;
   }
   getLatestCommit() {
@@ -5645,13 +5686,14 @@ function _buildDagHandle(store, config) {
     getCertificatesFromRound: (fromRound) => store.getCertificatesFromRound(fromRound),
     certificateCount: () => store.certificateCount(),
     transactionCount: () => store.transactionCount(),
-    pruneCertificatesBefore: (cutoff) => store.pruneCertificatesBefore(cutoff),
+    pruneCertificatesBefore: (cutoff, storedCutoff) => store.pruneCertificatesBefore(cutoff, storedCutoff),
     incrementalVacuum: (maxPages) => store.incrementalVacuum(maxPages),
 
     // ── Commit checkpoints (§15 Bullshark anchor commits) ───────────────
     saveCommit: (rec) => store.saveCommit(rec),
     clearCommits: () => store.clearCommits(),
     getCommit: (round) => store.getCommit(round),
+    getCommitAtOrBefore: (round) => store.getCommitAtOrBefore(round),
     getLatestCommit: () => store.getLatestCommit(),
     getCommitsFromRound: (fromRound) => store.getCommitsFromRound(fromRound),
     getCommitsInRoundRange: (fromRound, toRound, limit) => store.getCommitsInRoundRange(fromRound, toRound, limit),
@@ -5675,6 +5717,8 @@ function _buildDagHandle(store, config) {
     // the joiner's getActiveCommittee derives a different K-window than
     // full-history nodes for the K rounds after snapshot install.
     iterateCertsByRoundRange: (fromRound, toRound) => store.iterateCertsByRoundRange(fromRound, toRound),
+    streamCertificates: (fromRound, toRound) => store.streamCertificates(fromRound, toRound),
+    getEarliestStoredCertRound: () => store.getEarliestStoredCertRound(),
 
     // ── Committee history (§4 + #34 — chain-of-trust) ───────────────────
     // saveCommitteeRotation: write a rotation row (idempotent on rotation_number).
@@ -5875,10 +5919,14 @@ function initDAG(config) {
 }
 
 // ─── Async entry point (Knex / SQLite / MemoryStore) ─────────────────────────
-// Used by node/src/index.js. Awaits KnexAdapter.migrate() for server-side DBs;
-// falls back to initDAG() for SQLite and memory paths (resolves synchronously).
+// Used by node/src/index.js. A configured server database is the only store the
+// node may run on: when it cannot be opened this throws, because on another store
+// the node would start a new chain. Without one, initDAG() takes the SQLite file
+// or memory.
+const DB_CONNECT_ATTEMPTS = 15; // with the pauses below: about two minutes
+
 async function initDAGAsync(config) {
-  const { createStore } = require("./db/index");
+  const { createStore, resolveDriver } = require("./db/index");
   const store = createStore(config, log);
   if (!store) {
     // SQLite or memory — run schema migrations then use sync path.
@@ -5889,28 +5937,28 @@ async function initDAGAsync(config) {
     return initDAG(config);
   }
 
-  // Retry up to 5 times so the node tolerates the DB container starting after
-  // the node container (profiles-based compose or slow DB init).
-  const MAX_ATTEMPTS = 5;
-  let lastErr;
-  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    try {
-      await store.migrate();
-      log.info(`DAG store: Knex (${config.dbDriver || process.env.DB_DRIVER}) @ ${config.dbName || process.env.DB_NAME || "tip_protocol"}`);
-      return _buildDagHandle(store, config);
-    } catch (err) {
-      lastErr = err;
-      if (attempt < MAX_ATTEMPTS) {
-        const delaySec = attempt * 2;
-        log.warn(`Knex init attempt ${attempt}/${MAX_ATTEMPTS} failed: ${err.message} — retrying in ${delaySec}s`);
+  const driver = resolveDriver(config);
+  try {
+    // The database container may start after the node's: wait for a connection.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await store.connect();
+        break;
+      } catch (err) {
+        if (attempt === DB_CONNECT_ATTEMPTS) throw err;
+        const delaySec = Math.min(attempt * 2, 10);
+        log.warn(`Database connection attempt ${attempt}/${DB_CONNECT_ATTEMPTS} failed: ${err.message || err.code}; next one in ${delaySec}s`);
         await new Promise(r => setTimeout(r, delaySec * 1000));
       }
     }
+    // What fails from here on (a migration this release does not know) does not fix itself.
+    await store.migrate();
+    log.info(`DAG store: Knex (${driver}) @ ${config.dbName || process.env.DB_NAME || "tip_protocol"}`);
+    return _buildDagHandle(store, config);
+  } catch (err) {
+    store.close();
+    throw new Error(`The configured database (${driver}) cannot be opened: ${err.message || err.code}. The node stops: on another store it would start a new chain.`, { cause: err });
   }
-
-  log.warn(`Knex init failed after ${MAX_ATTEMPTS} attempts (${lastErr.message}) — falling back to SQLite/memory`);
-  try { store.close(); } catch { /* ignore */ }
-  return initDAG(config);
 }
 
 // ─── Write genesis block and founding VP into a fresh store ──────────────────

@@ -196,7 +196,7 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
     // cert frames; joiner falls back to §14 snapshot sync.
     let earliestRound = 1;
     try {
-      const e = dag.getEarliestCertRound();
+      const e = dag.getEarliestStoredCertRound();
       if (e > 0) earliestRound = e;
     } catch { /* earliestRound stays 1 */ }
 
@@ -234,18 +234,11 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
           snapshotRequired: false,
           earliestAvailableRound: earliestRound,
         },
-        certsGenerator: function* () {
-          for (let r = fromRound; r <= latestRound; r++) {
-            let certs;
-            try { certs = dag.getCertificatesByRound(r); }
-            catch (err) {
-              log.warn(`Sync: failed to read round ${r}: ${err.message}`);
-              continue;
-            }
-            for (const cert of certs) {
-              yield cert;
-              certsSent++;
-            }
+        // A failed read ends the stream without a footer: the joiner asks again, and never takes a gap for the whole range.
+        certsGenerator: async function* () {
+          for await (const cert of dag.streamCertificates(fromRound, latestRound)) {
+            yield cert;
+            certsSent++;
           }
         },
         // Footer is computed lazily so certsSent reflects actual emission.
@@ -277,7 +270,7 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
    * @param stream                      libp2p stream
    * @param remotePeer                  peer ID for logging
    * @param opts.header                 SyncResponseHeader payload (camelCase field names)
-   * @param opts.certsGenerator         optional generator<Certificate> — null if snapshot_required/error
+   * @param opts.certsGenerator         optional async generator<Certificate> — null if snapshot_required/error
    * @param opts.footer                 SyncResponseFooter payload, or () => payload for lazy construction
    */
   async function _sendFramedResponse(stream, remotePeer, { header, certsGenerator, footer }) {
@@ -307,7 +300,7 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
         armStall();
 
         if (typeof certsGenerator === "function") {
-          for (const cert of certsGenerator()) {
+          for await (const cert of certsGenerator()) {
             yield frame(encode("Certificate", serializeCertificate(cert)));
             armStall();
           }
@@ -318,12 +311,15 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
       })()), abandoned]);
       return true;
     } catch (err) {
+      _abortStream(stream, err);
       log.warn(`Sync: stream write ${stalled ? "stalled" : "failed"} to ${remotePeer}: ${err.message}`);
       return false;
     } finally {
       clearTimeout(stallTimer);
     }
   }
+
+  const _pulls = new Set();   // pulls still running
 
   /**
    * Request sync from a peer — pull certificates we're missing.
@@ -336,7 +332,21 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
    *   only fetch the catch-up gap instead of the whole chain from round 1.
    * @returns {Promise<{ imported: number, fromRound: number, toRound: number, peerLatestRound: number }>}
    */
-  async function syncFromPeer(peerId, {
+  async function syncFromPeer(peerId, opts = {}) {
+    const pull = { startedAt: nowMs() };
+    _pulls.add(pull);
+    try { return await _pullFromPeer(peerId, opts); }
+    finally { _pulls.delete(pull); }
+  }
+
+  /** Start time (ms) of the oldest pull still running, 0 when there is none. */
+  function oldestPullAt() {
+    let at = 0;
+    for (const p of _pulls) if (!at || p.startedAt < at) at = p.startedAt;
+    return at;
+  }
+
+  async function _pullFromPeer(peerId, {
     fromRound: overrideFromRound,
     totalTimeoutMs: overrideTimeoutMs,
     maxResponseBytes: overrideMaxBytes,
@@ -584,6 +594,7 @@ function createSyncHandler({ dag, network, isAuthorizedPeer = () => false, onCer
     isServingTo,
     registerProtocol,
     syncFromPeer,
+    oldestPullAt,
     onCertificateCommitted,
     onCertsPruned,
     merkleRoot,

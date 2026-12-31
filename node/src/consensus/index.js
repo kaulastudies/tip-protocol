@@ -25,6 +25,7 @@ const { createCommitHandler } = require("./commit-handler");
 const { createSyncHandler } = require("../sync/sync-handler");
 const { createCertGate } = require("./cert-gate");
 const { parentQuorumRefusal } = require("./parent-quorum");
+const { activeAtRound } = require("./deterministic-commit");
 const { createBackfill } = require("./backfill");
 const { createCryptoPool } = require("../lib/crypto-pool");
 const { collectTxSignatureInputs } = require("../schemas/_common");
@@ -227,7 +228,7 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
     // Keep the cert-DAG merkle GC-aligned: re-source the sync-handler tree when
     // bullshark prunes old certs, so all nodes' roots reflect the same live set.
     onCertsPruned: () => { try { syncHandler.onCertsPruned(); } catch { /* ignore */ } },
-    certRetentionFloor: () => (snapshotHandlerForRetention ? snapshotHandlerForRetention.certRetentionFloor() : 0),
+    certRetentionFloor: (lowestPin) => (snapshotHandlerForRetention ? snapshotHandlerForRetention.certRetentionFloor(lowestPin) : 0),
     onMissingCertsTimeout: (voteRound, missingCount) => {
       if (antiEntropyForResync && typeof antiEntropyForResync.triggerSnapshotResync === "function") {
         // Stagger resync by node_id so all nodes don't simultaneously enter
@@ -295,7 +296,12 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
       }) : null,
     } : null,
   });
-  _driveCommitAfterSync = (round) => bullshark.driveCommit(round);
+  // Under the deterministic commit rule an anchor parked for a certificate that this sync brought
+  // commits before the later ones.
+  _driveCommitAfterSync = (round) => {
+    if (activeAtRound(round)) bullshark.recheckParkedAnchor();
+    return bullshark.driveCommit(round);
+  };
 
   // Deferred AE ref — narwhal needs to call AE's isPeerDivergent at batch-
   // ack time, but AE is constructed AFTER narwhal (it takes narwhal as a
@@ -432,6 +438,9 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
       || (typeof snapshotHandler.isServingTo === "function" && snapshotHandler.isServingTo(peerId))
       || (typeof syncHandler.isServingTo === "function" && syncHandler.isServingTo(peerId)));
   }
+  if (network && typeof network.onPeerDisconnected === "function") {
+    network.onPeerDisconnected((peerId) => snapshotHandler.joinerDisconnected(peerId));
+  }
   if (network && typeof network.setStaleGossipCheck === "function") {
     network.setStaleGossipCheck((topic, data) => narwhal.isStaleGossip(topic, data));
   }
@@ -472,6 +481,8 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
     getConsensusState: () => ({
       round: narwhal.currentRound(),
       committed_round: bullshark.lastCommittedRound(),
+      ordering_base_round: bullshark.orderingBaseRound(),
+      parked_gap_round: bullshark.parkedAnchorGap()?.round || 0,   // an anchor waits for a certificate of this round
       consensus_index: bullshark.stats().consensusIndex || 0,
       // Live-computed from the in-memory canonical state, NOT cached from
       // the latest commit row. Reading from the commit row only refreshes
@@ -499,6 +510,7 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
         };
       })(),
     }),
+    getStateRootAt: (round) => dag.getCommitAtOrBefore(round)?.state_merkle_root || "",
     // Bug 3: cancel any deferred anchor timer on snapshot install failure.
     // On success, onSnapshotInstalled (in snapshotHandler) calls cancelPendingCommit.
     // On failure, nothing did — the stale timer could fire later and trigger another
@@ -547,6 +559,7 @@ function initConsensus({ dag, scoring, config, network, isAuthorizedPeer = () =>
   if (network) {
     // Auto-sync after handshake completes
     network.onPeerAuthorized(async (peerId, tipNodeId) => {
+      snapshotHandler.joinerConnected(peerId);
       await onPeerAuthorized(peerId, tipNodeId, {
         syncHandler, snapshotHandler, commitHandler, dag, narwhal, bullshark, nodeId,
         queryPeerStatus: antiEntropy.queryPeer,
