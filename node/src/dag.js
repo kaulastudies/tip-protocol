@@ -1735,6 +1735,13 @@ class MemoryStore {
     }
     return latest;
   }
+  getCommitAtOrBefore(round) {
+    let last = null;
+    for (const c of this._commits.values()) {
+      if (c.round <= round && (!last || c.round > last.round)) last = c;
+    }
+    return last;
+  }
   getCommitsFromRound(fromRound) {
     return [...this._commits.values()]
       .filter(c => c.round >= fromRound)
@@ -3413,6 +3420,9 @@ class SQLiteStore {
          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
       ),
       getCommit: this.db.prepare("SELECT * FROM commits WHERE round=?"),
+      getCommitAtOrBefore: this.db.prepare(
+        "SELECT * FROM commits WHERE round<=? ORDER BY round DESC LIMIT 1"
+      ),
       getCommitsFromRound: this.db.prepare(
         "SELECT * FROM commits WHERE round>=? ORDER BY round ASC"
       ),
@@ -4499,6 +4509,10 @@ class SQLiteStore {
   clearCommits() { this.db.prepare("DELETE FROM commits").run(); }
   getCommit(round) {
     const row = this._stmts.getCommit.get(round);
+    return row ? this._parseCommit(row) : null;
+  }
+  getCommitAtOrBefore(round) {
+    const row = this._stmts.getCommitAtOrBefore.get(round);
     return row ? this._parseCommit(row) : null;
   }
   getLatestCommit() {
@@ -5671,6 +5685,7 @@ function _buildDagHandle(store, config) {
     saveCommit: (rec) => store.saveCommit(rec),
     clearCommits: () => store.clearCommits(),
     getCommit: (round) => store.getCommit(round),
+    getCommitAtOrBefore: (round) => store.getCommitAtOrBefore(round),
     getLatestCommit: () => store.getLatestCommit(),
     getCommitsFromRound: (fromRound) => store.getCommitsFromRound(fromRound),
     getCommitsInRoundRange: (fromRound, toRound, limit) => store.getCommitsInRoundRange(fromRound, toRound, limit),
